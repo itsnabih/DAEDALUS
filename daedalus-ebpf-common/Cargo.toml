@@ -1,0 +1,14 @@
+[package]
+name = "daedalus-ebpf-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared no_std #[repr(C)] structs exchanged between daedalus-ebpf (kernel) and daedalus-proxy (user-space)."
+
+[features]
+default = []
+user = ["dep:aya"]
+
+[dependencies]
+aya = { workspace = true, optional = true }

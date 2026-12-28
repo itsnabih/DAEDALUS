@@ -1,0 +1,13 @@
+[package]
+name = "daedalus-detect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Plane 3 multi-engine detection pipeline (AI cadence, RMC, Anti-BOLA state graph, fuzzer, headless/tripwire)."
+
+[dependencies]
+async-trait.workspace = true
+daedalus-core.workspace = true
+moka.workspace = true
+tracing.workspace = true

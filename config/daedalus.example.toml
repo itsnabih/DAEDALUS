@@ -1,0 +1,45 @@
+[server]
+listen_addr = "0.0.0.0:8443"
+upstream_addr = "http://127.0.0.1:8080"
+canary_listen_addr = "0.0.0.0:9090"
+secret_key_env = "DAEDALUS_HMAC_SECRET"
+# Set both to terminate TLS (HTTP/2 via ALPN + JA4). Unset = cleartext HTTP/1.1 and h2c.
+# tls_cert_path = "certs/fullchain.pem"
+# tls_key_path = "certs/privkey.pem"
+
+[limits]
+max_tracked_actors = 100_000
+actor_ttl_secs = 900
+max_concurrent_trickles = 5000
+max_trickles_per_subnet = 50
+max_state_graph_ids_per_session = 2048
+max_connections = 20_000
+
+[scoring]
+decay_lambda = 0.0015
+threshold_shadow = 0.30
+threshold_friction = 0.55
+threshold_labyrinth = 0.75
+
+[labyrinth]
+enable_anti_calibration = true
+enable_tech_chimera = true
+enable_html_markov_stream = true
+enable_headless_gzip_drain = true
+default_trickle_chunk_bytes = 48
+default_trickle_delay_ms = 450
+
+[verified_bots]
+enable_fcrdns = true
+cache_ttl_secs = 86400
+allowed_suffixes = [".googlebot.com", ".search.msn.com", ".applebot.apple.com"]
+
+[telemetry]
+jsonl_path = "/var/log/daedalus/ttp_events.jsonl"
+otlp_endpoint = "" # Optional: "http://127.0.0.1:4317"
+
+[hardening]
+enable_backend_mimicry = true
+mimicry_probe_count = 3
+enable_bypass_header = true
+bypass_header = "X-Daedalus-Bypass"

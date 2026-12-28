@@ -1,0 +1,11 @@
+/target
+/daedalus-ebpf/target
+**/*.rs.bk
+*.jsonl
+.env
+.env.local
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

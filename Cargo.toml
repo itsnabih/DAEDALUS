@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "daedalus-core",
+    "daedalus-ebpf-common",
+    "daedalus-detect",
+    "daedalus-labyrinth",
+    "daedalus-telemetry",
+    "daedalus-proxy",
+]
+# Excluded from default workspace members so Windows/macOS/standard Linux builds
+# succeed without `bpf-linker` or a nightly `bpfel-unknown-none` toolchain.
+exclude = [
+    "daedalus-ebpf",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["DAEDALUS Contributors"]
+
+[workspace.dependencies]
+# Internal workspace crates
+daedalus-core = { path = "daedalus-core" }
+daedalus-ebpf-common = { path = "daedalus-ebpf-common" }
+daedalus-detect = { path = "daedalus-detect" }
+daedalus-labyrinth = { path = "daedalus-labyrinth" }
+daedalus-telemetry = { path = "daedalus-telemetry" }
+
+# Async & networking
+tokio = { version = "1", features = ["full"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+rustls = "0.23"
+dotenvy = "0.15"
+tokio-rustls = "0.26"
+
+# Serialization, config, errors & traits
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+
+# Concurrency & bounded state
+moka = { version = "0.12", features = ["future", "sync"] }
+arc-swap = "1"
+
+# Crypto & deterministic PRNG
+rand = "0.8"
+rand_chacha = "0.3"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+
+# Parsing, HTML rewriting, compression & DNS/IP lookup
+lol_html = "2"
+async-compression = { version = "0.4", features = ["tokio", "gzip", "brotli"] }
+hickory-resolver = "0.24"
+ip_network = "0.4"
+ip_network_table = "0.2"
+
+# Time & telemetry
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Optional eBPF user-space loader (enabled via feature flag on Linux)
+aya = "0.13"

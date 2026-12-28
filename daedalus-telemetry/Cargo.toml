@@ -1,0 +1,19 @@
+[package]
+name = "daedalus-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Plane 5 non-blocking JSONL/OTel telemetry logger and OOB canary attribution listener."
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+daedalus-core.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

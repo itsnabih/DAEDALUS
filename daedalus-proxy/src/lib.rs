@@ -1,0 +1,79 @@
+//! Plane 2: Ingress gateway, transport fingerprinting, verified crawler fast-pass,
+//! upstream reverse proxy, `lol_html` tripwire injection, and runtime wiring.
+
+pub mod bypass;
+pub mod ebpf_bridge;
+pub mod fingerprint;
+pub mod html_injector;
+pub mod ingress;
+pub mod mimicry;
+pub mod tls;
+pub mod upstream;
+pub mod verified_bots;
+
+use std::sync::Arc;
+
+use daedalus_core::config::DaedalusConfig;
+use daedalus_core::crypto::CryptoContext;
+use daedalus_core::traits::{BotVerifier, DetectionEngine, TcpMetaProvider, TelemetrySink};
+use daedalus_detect::{
+    CadenceEngine, DetectionPipeline, FuzzerEngine, HeadlessEngine, RmcEngine, StateGraphEngine,
+};
+use daedalus_labyrinth::LabyrinthEngine;
+use daedalus_telemetry::AsyncJsonlLogger;
+
+use crate::bypass::BypassValidator;
+use crate::mimicry::BackendMimicryProfile;
+use crate::verified_bots::VerifiedBotChecker;
+
+/// Shared immutable application state injected into every ingress connection.
+pub struct AppState {
+    pub config: DaedalusConfig,
+    pub crypto: Arc<CryptoContext>,
+    pub detection: Arc<DetectionPipeline>,
+    pub labyrinth: Arc<LabyrinthEngine>,
+    pub telemetry: Arc<dyn TelemetrySink>,
+    pub bot_verifier: Arc<dyn BotVerifier>,
+    pub tcp_meta: Arc<dyn TcpMetaProvider>,
+    pub mimicry: BackendMimicryProfile,
+    pub bypass: BypassValidator,
+}
+
+impl AppState {
+    /// Wire every plane from configuration. Must run inside a Tokio runtime.
+    pub async fn from_config(config: DaedalusConfig, crypto: CryptoContext) -> Self {
+        let crypto = Arc::new(crypto);
+        let limits = &config.limits;
+        let engines: Vec<Arc<dyn DetectionEngine>> = vec![
+            Arc::new(CadenceEngine::new(limits)),
+            Arc::new(RmcEngine::new(limits)),
+            Arc::new(StateGraphEngine::new(limits)),
+            Arc::new(FuzzerEngine::new(limits)),
+            Arc::new(HeadlessEngine::new(limits)),
+        ];
+        Self {
+            detection: Arc::new(DetectionPipeline::new(
+                limits,
+                config.scoring.clone(),
+                config.labyrinth.default_trickle_delay_ms,
+                engines,
+            )),
+            labyrinth: Arc::new(LabyrinthEngine::new(
+                Arc::clone(&crypto),
+                config.labyrinth.clone(),
+                limits,
+            )),
+            telemetry: Arc::new(AsyncJsonlLogger::spawn(&config.telemetry)),
+            bot_verifier: Arc::new(VerifiedBotChecker::new(&config.verified_bots)),
+            tcp_meta: ebpf_bridge::default_provider(),
+            mimicry: BackendMimicryProfile::calibrate(
+                &config.server.upstream_addr,
+                &config.hardening,
+            )
+            .await,
+            bypass: BypassValidator::new(Arc::clone(&crypto), config.hardening.clone()),
+            crypto,
+            config,
+        }
+    }
+}
