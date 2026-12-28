@@ -7,7 +7,7 @@ use daedalus_core::traits::DetectionEngine;
 use daedalus_core::types::{RequestContext, ResponseSummary, SignalVector};
 
 use crate::actor_map::ActorMap;
-use crate::extract::is_static_asset;
+use crate::extract::{hash64, is_static_asset};
 
 const NOT_FOUND_WINDOW: usize = 8;
 const MIN_ASCENDING: usize = 6;
@@ -16,6 +16,8 @@ const EXTENSION_WINDOW: Duration = Duration::from_secs(15);
 const MIN_EXTENSIONS: usize = 4;
 const MAX_EXTENSION_ENTRIES: usize = 32;
 const MAX_PATH: usize = 256;
+const BURST_WINDOW: Duration = Duration::from_secs(10);
+const BURST_PATHS: usize = 20;
 /// One random-looking 404 may be a stale link, so it only counts half.
 const CALIBRATION_SIGNAL: f64 = 0.5;
 
@@ -26,6 +28,7 @@ const CALIBRATION_SIGNAL: f64 = 0.5;
 /// 2. Lexicographic drift: >= 6 of 8 consecutive 404 paths in ascending order within 10s
 ///    (longest ascending subsequence, so concurrent workers do not hide the order).
 /// 3. Extension-permutation bursts: >= 4 distinct extensions on the same stem in 15s.
+/// 4. Not-found bursts: >= 20 distinct 404 paths in 10s, which catches shuffled wordlists.
 ///
 /// Missing static assets are ignored: a stale deploy or broken gallery causes those.
 pub struct FuzzerEngine {
@@ -36,6 +39,8 @@ pub struct FuzzerEngine {
 struct State {
     not_found: VecDeque<(Instant, String)>,
     extensions: VecDeque<(Instant, String, String)>,
+    burst: HashSet<u64>,
+    burst_started: Option<Instant>,
     /// Evidence from responses, reported with the actor's next request.
     pending: f64,
 }
@@ -158,6 +163,18 @@ impl DetectionEngine for FuzzerEngine {
             if probe {
                 state.pending += CALIBRATION_SIGNAL;
             }
+            let started = *state.burst_started.get_or_insert(ctx.received_at);
+            if ctx.received_at.saturating_duration_since(started) > BURST_WINDOW {
+                state.burst.clear();
+                state.burst_started = Some(ctx.received_at);
+            }
+            state.burst.insert(hash64(&path));
+            if state.burst.len() >= BURST_PATHS {
+                state.burst.clear();
+                state.burst_started = None;
+                state.pending += 1.0;
+            }
+
             // Responses finish out of order; keep the window in arrival order.
             let window = &mut state.not_found;
             let position = window.partition_point(|(at, _)| *at <= ctx.received_at);
@@ -229,6 +246,18 @@ mod tests {
         let images: Vec<String> = (1..9).map(|i| format!("/img{i}.png")).collect();
         let images: Vec<&str> = images.iter().map(String::as_str).collect();
         assert_eq!(scan(&images, 404).await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn detects_shuffled_wordlists_by_volume() {
+        // 7 is coprime to 20 and keeps ascending runs below the drift threshold.
+        let paths: Vec<String> = (0..20)
+            .map(|i| format!("/w{:02}", 19 - i * 7 % 20))
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        assert_eq!(scan(&paths, 404).await, 1.0);
+        assert_eq!(scan(&paths[..19], 404).await, 0.0);
+        assert_eq!(scan(&["/gone"; 40], 404).await, 0.0);
     }
 
     #[tokio::test]

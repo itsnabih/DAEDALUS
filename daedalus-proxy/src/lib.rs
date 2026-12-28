@@ -45,6 +45,8 @@ impl AppState {
     pub async fn from_config(config: DaedalusConfig, crypto: CryptoContext) -> Self {
         let crypto = Arc::new(crypto);
         let limits = &config.limits;
+        let mimicry =
+            BackendMimicryProfile::calibrate(&config.server.upstream_addr, &config.hardening).await;
         let engines: Vec<Arc<dyn DetectionEngine>> = vec![
             Arc::new(CadenceEngine::new(limits)),
             Arc::new(RmcEngine::new(limits)),
@@ -63,15 +65,12 @@ impl AppState {
                 Arc::clone(&crypto),
                 config.labyrinth.clone(),
                 limits,
+                mimicry.json_error_envelope.as_deref(),
             )),
             telemetry: Arc::new(AsyncJsonlLogger::spawn(&config.telemetry)),
             bot_verifier: Arc::new(VerifiedBotChecker::new(&config.verified_bots)),
             tcp_meta: ebpf_bridge::default_provider(),
-            mimicry: BackendMimicryProfile::calibrate(
-                &config.server.upstream_addr,
-                &config.hardening,
-            )
-            .await,
+            mimicry,
             bypass: BypassValidator::new(Arc::clone(&crypto), config.hardening.clone()),
             crypto,
             config,

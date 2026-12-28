@@ -69,6 +69,8 @@ pub struct RequestContext {
     pub bypass_authenticated: bool,
     /// The request fetches a CSS beacon URL issued by this server.
     pub beacon_verified: bool,
+    /// The path contains a signed slug that only labyrinth pages hand out.
+    pub labyrinth_url: bool,
     pub received_at: Instant,
 }
 
@@ -188,23 +190,30 @@ pub enum DefenseAction {
     },
 }
 
+/// Body of a labyrinth response.
+pub enum LabyrinthBody {
+    Full(Bytes),
+    /// Generated while it is being sent, so its size never occupies memory.
+    Lazy {
+        approx_len: usize,
+        chunks: Box<dyn Iterator<Item = Bytes> + Send>,
+    },
+}
+
 /// Synthetic HTTP response returned by a Plane 4 labyrinth generator.
-#[derive(Debug, Clone)]
 pub struct LabyrinthResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-    pub use_trickle: bool,
+    pub body: LabyrinthBody,
     pub content_encoding: Option<String>,
 }
 
 impl LabyrinthResponse {
-    pub fn new(status: u16, content_type: impl Into<String>, body: Vec<u8>) -> Self {
+    pub fn new(status: u16, content_type: impl Into<String>, body: impl Into<Bytes>) -> Self {
         Self {
             status,
             headers: vec![("content-type".to_string(), content_type.into())],
-            body,
-            use_trickle: false,
+            body: LabyrinthBody::Full(body.into()),
             content_encoding: None,
         }
     }

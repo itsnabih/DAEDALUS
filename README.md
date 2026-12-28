@@ -67,6 +67,6 @@ cargo build --release --features ebpf
 - [x] **Scaffold Awal**: Struktur multi-crate workspace, kontrak trait, math `S(t)`, codec kriptografi/canary, konfigurasi TOML, dan Dockerfile.
 - [x] **Phase 1**: Transparent HTTP/1.1 & HTTP/2 reverse proxy di `daedalus-proxy` (TLS opsional + JA4, WebSocket, kalibrasi mimicry) + verifikasi latency `< 2 ms`.
 - [x] **Phase 2**: Mesin deteksi `fuzzer`, `cadence`, `rmc`, `state_graph`, `headless`, `lol_html` tripwire, dan FCrDNS `verified_bots`.
-- [ ] **Phase 3**: Seluruh generator labirin aktif (`api_labyrinth`, `anti_calibration`, `chimera`, `js_poison`, `html_labyrinth`, `browser_drain`, `trickle`).
+- [x] **Phase 3**: Seluruh generator labirin aktif (`api_labyrinth`, `anti_calibration`, `chimera`, `js_poison`, `html_labyrinth`, `browser_drain`, `trickle`).
 - [ ] **Phase 4**: Dynamic Wasm PoW (`wasm_pow`), `AsyncJsonlLogger`, dan `CanaryCatcherServer`.
 - [ ] **Phase 5**: Program XDP `daedalus-ebpf` (`--features ebpf`), hardening seccomp/non-root, dan stress test 10k req/s.

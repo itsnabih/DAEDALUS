@@ -152,7 +152,8 @@ impl ScoringEngine {
             .max(self.weights.w_cadence * signals.f_cadence);
         let fuzzer_score = self.weights.w_fuzzer * signals.f_fuzzer;
         let crawler_score = (self.weights.w_headless * signals.f_headless)
-            .max(self.weights.w_dom_trap * signals.f_dom_trap);
+            .max(self.weights.w_dom_trap * signals.f_dom_trap)
+            .max(self.weights.w_spoof_bot * signals.f_spoof_bot);
         let ja4_score = self.weights.w_ja4_mismatch * signals.f_ja4_mismatch;
 
         if fuzzer_score >= api_score && fuzzer_score >= crawler_score && fuzzer_score > 0.0 {

@@ -80,6 +80,22 @@ impl CryptoContext {
         mac.verify_slice(&sig_bytes).is_ok()
     }
 
+    /// 16 hex digits for labyrinth URLs: 8 chosen by the caller, 8 of signature. Whoever
+    /// later requests such a URL has been inside the labyrinth.
+    pub fn issue_slug(&self, random: u32) -> String {
+        let id = format!("{random:08x}");
+        let signature = self.sign_token(format!("slug:{id}").as_bytes());
+        format!("{id}{}", &signature[..8])
+    }
+
+    pub fn contains_issued_slug(&self, path: &str) -> bool {
+        path.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|part| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+            .any(|part| {
+                u32::from_str_radix(&part[..8], 16).is_ok_and(|id| self.issue_slug(id) == part)
+            })
+    }
+
     /// Encode a signed canary token carrying `(actor_key, kind)` so Plane 5's
     /// `canary_catcher` can attribute external hits back to the originating actor.
     pub fn encode_canary(&self, actor_key: &str, kind: &str) -> String {
@@ -172,6 +188,15 @@ mod tests {
         let last = tampered.pop().unwrap_or('A');
         tampered.push(if last == 'A' { 'B' } else { 'A' });
         assert_eq!(ctx.decode_and_verify_canary(&tampered), None);
+    }
+
+    #[test]
+    fn slugs_verify_inside_paths() {
+        let ctx = CryptoContext::new(b"test-secret".to_vec());
+        let slug = ctx.issue_slug(7);
+        assert!(ctx.contains_issued_slug(&format!("/archive/annual-report-{slug}")));
+        assert!(ctx.contains_issued_slug(&format!("/static/app.{slug}.js")));
+        assert!(!ctx.contains_issued_slug("/archive/annual-report-0000000700000000"));
     }
 
     #[test]

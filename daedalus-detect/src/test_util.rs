@@ -21,6 +21,7 @@ pub fn request(method: &str, path: &str) -> RequestContext {
         bot_status: BotVerificationStatus::NotBot,
         bypass_authenticated: false,
         beacon_verified: false,
+        labyrinth_url: false,
         received_at: Instant::now(),
     }
 }

@@ -6,9 +6,12 @@ use bytes::Bytes;
 use chrono::Utc;
 use daedalus_core::error::{DaedalusError, Result};
 use daedalus_core::events::{EventSeverity, TtpEvent};
-use daedalus_core::types::{DefenseAction, DefenseMode, RequestContext, ResponseSummary};
-use http_body_util::{BodyExt, Limited};
-use hyper::body::Incoming;
+use daedalus_core::types::{
+    DefenseAction, DefenseMode, LabyrinthResponse, RequestContext, ResponseSummary,
+};
+use futures_util::StreamExt;
+use http_body_util::{BodyExt, Limited, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::header::{HeaderMap, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
@@ -232,6 +235,7 @@ async fn handle_request(
         actor_id,
         method: req.method().as_str().to_string(),
         beacon_verified: is_issued_beacon(&state.crypto, &path),
+        labyrinth_url: state.crypto.contains_issued_slug(&path),
         path,
         query: req.uri().query().map(ToOwned::to_owned),
         user_agent,
@@ -276,32 +280,32 @@ async fn handle_request(
             (resp, None)
         }
         DefenseAction::ServeWasmPow { difficulty_bits } => {
+            // A challenged scanner receives no more backend 404s. Count its misses here so
+            // that it moves on to the labyrinth instead of filtering out one uniform page.
+            let miss = ResponseSummary {
+                status: 404,
+                content_type: None,
+            };
+            state.detection.observe_response(&ctx, &miss);
             let pow = state
                 .labyrinth
                 .wasm_pow
                 .render_challenge(&ctx.actor_id, difficulty_bits);
-            (
-                build_bytes_response(pow.status, pow.headers, pow.body),
-                None,
-            )
+            (labyrinth_response(pow, &ctx, &state, 0), None)
         }
-        DefenseAction::RouteToLabyrinth { profile, .. } => {
-            match state.labyrinth.dispatch(profile, &ctx).await {
-                Ok(lab_resp) => (
-                    build_bytes_response(lab_resp.status, lab_resp.headers, lab_resp.body),
-                    Some(profile),
-                ),
+        DefenseAction::RouteToLabyrinth {
+            profile,
+            trickle_ms,
+        } => {
+            let profile = state.labyrinth.resolve_profile(profile, &ctx);
+            let resp = match state.labyrinth.dispatch(profile, &ctx).await {
+                Ok(resp) => labyrinth_response(resp, &ctx, &state, trickle_ms),
                 Err(err) => {
                     tracing::error!(error = %err, "labyrinth generation failed");
-                    (
-                        Response::builder()
-                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                            .body(full_body("internal error"))
-                            .expect("static response"),
-                        Some(profile),
-                    )
+                    build_bytes_response(500, Vec::new(), b"internal error".to_vec())
                 }
-            }
+            };
+            (resp, Some(profile))
         }
     };
 
@@ -330,6 +334,32 @@ async fn handle_request(
         .await;
 
     Ok(response)
+}
+
+/// Turn a synthetic response into a paced HTTP response that resembles the backend.
+fn labyrinth_response(
+    resp: LabyrinthResponse,
+    ctx: &RequestContext,
+    state: &AppState,
+    trickle_ms: u64,
+) -> Response<ProxyBody> {
+    let mut headers = resp.headers;
+    if let Some(encoding) = resp.content_encoding {
+        headers.push(("content-encoding".to_string(), encoding));
+    }
+    // Keep fakes out of every cache: they must not outlive the actor's score.
+    headers.push(("cache-control".to_string(), "no-store".to_string()));
+    if !headers.iter().any(|(name, _)| name == "server") {
+        let server = state.mimicry.server_header.clone();
+        headers.extend(server.map(|value| ("server".to_string(), value)));
+    }
+    let stream = state
+        .labyrinth
+        .trickle
+        .stream(&ctx.actor_id, resp.body, trickle_ms)
+        .map(|chunk| Ok(Frame::data(chunk)));
+    build_bytes_response(resp.status, headers, Vec::new())
+        .map(|_| StreamBody::new(stream).boxed_unsync())
 }
 
 /// Whether a request body is small and structured enough to buffer for detection.

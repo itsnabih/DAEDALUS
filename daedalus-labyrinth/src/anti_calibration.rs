@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use daedalus_core::crypto::CryptoContext;
 use daedalus_core::error::Result;
 use daedalus_core::traits::LabyrinthGenerator;
 use daedalus_core::types::{LabyrinthProfile, LabyrinthResponse, RequestContext};
@@ -6,16 +9,19 @@ use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
+use crate::prose;
+
 const STATUS_POOL: &[u16] = &[200, 301, 302, 401, 403, 405];
 
 /// Deterministic anti-auto-calibration breaker designed to defeat `ffuf -ac`
 /// by varying HTTP status codes, byte lengths, word counts, and line counts per URL.
-#[derive(Debug, Default)]
-pub struct AntiCalibrationGenerator;
+pub struct AntiCalibrationGenerator {
+    crypto: Arc<CryptoContext>,
+}
 
 impl AntiCalibrationGenerator {
-    pub fn new() -> Self {
-        Self
+    pub fn new(crypto: Arc<CryptoContext>) -> Self {
+        Self { crypto }
     }
 }
 
@@ -32,19 +38,34 @@ impl LabyrinthGenerator for AntiCalibrationGenerator {
     ) -> Result<LabyrinthResponse> {
         let mut rng = ChaCha8Rng::from_seed(rng_seed);
         let status = STATUS_POOL[rng.gen_range(0..STATUS_POOL.len())];
-        let lines = rng.gen_range(2..18);
 
-        // TODO (Phase 3): Replace stub body with richer word/line/byte entropy templates.
-        let mut body = String::new();
-        for i in 0..lines {
-            let token: u32 = rng.gen();
-            body.push_str(&format!("entry_{} {:08x}\n", i, token));
+        // Lines, words and bytes vary independently, so no single filter fits.
+        let mut body = String::from("<!DOCTYPE html>\n<html><body>\n");
+        for _ in 0..rng.gen_range(2..40) {
+            let max_words = rng.gen_range(1..16);
+            body.push_str(&format!(
+                "<p>{}</p>\n",
+                prose::sentence(&mut rng, max_words)
+            ));
         }
+        body.push_str(&format!(
+            "<!-- {} -->\n</body></html>\n",
+            "x".repeat(rng.gen_range(1..400))
+        ));
 
-        Ok(LabyrinthResponse::new(
-            status,
-            "text/plain; charset=utf-8",
-            body.into_bytes(),
-        ))
+        let mut resp = LabyrinthResponse::new(status, "text/html; charset=utf-8", body);
+        let extra = match status {
+            301 | 302 => Some((
+                "location",
+                format!("/portal/{}", self.crypto.issue_slug(rng.gen())),
+            )),
+            401 => Some(("www-authenticate", "Basic realm=\"internal\"".to_string())),
+            405 => Some(("allow", "POST, PUT".to_string())),
+            _ => None,
+        };
+        if let Some((name, value)) = extra {
+            resp.headers.push((name.to_string(), value));
+        }
+        Ok(resp)
     }
 }

@@ -28,7 +28,9 @@ use tokio::net::{TcpListener, TcpStream};
 type Body = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 async fn upstream(mut req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
-    let builder = Response::builder().header("server", "dummy/1.0");
+    let builder = Response::builder()
+        .header("server", "dummy/1.0")
+        .header("x-backend", "1");
     Ok(match req.uri().path() {
         "/fast" => builder.body(Full::from("ok").boxed()),
         "/echo" => {
@@ -153,6 +155,7 @@ async fn start_proxy(upstream: SocketAddr, tls: Option<(String, String)>) -> Pro
     let dir = TempDir::new();
     let mut config = DaedalusConfig::default();
     config.server.upstream_addr = format!("http://{upstream}");
+    config.labyrinth.default_trickle_delay_ms = 1;
     config.telemetry.jsonl_path = dir.file("events.jsonl");
     if let Some((cert, key)) = tls {
         std::fs::write(dir.file("cert.pem"), cert).unwrap();
@@ -349,9 +352,7 @@ impl Proxy {
     /// Whether `path` is still answered by the real backend.
     async fn reaches_backend(&self, path: &str) -> bool {
         let resp = self.get(path).await;
-        resp.headers()
-            .get("server")
-            .is_some_and(|v| v == "dummy/1.0")
+        resp.headers().contains_key("x-backend")
     }
 }
 
@@ -368,7 +369,9 @@ async fn honey_link_flips_the_session_silently() {
     assert!(proxy.reaches_backend("/fast").await);
     let trap = proxy.get(&find_url(&html, "/_s/")).await;
     assert_eq!(trap.status(), 200);
-    assert!(trap.headers().get("server").is_none());
+    assert_eq!(trap.headers()["server"], "dummy/1.0", "backend is imitated");
+    assert_eq!(trap.headers()["cache-control"], "no-store");
+    assert!(!trap.headers().contains_key("x-backend"));
     assert!(!proxy.reaches_backend("/fast").await);
 }
 
@@ -392,11 +395,30 @@ async fn browsers_pass_while_beaconless_crawlers_are_caught() {
 }
 
 #[tokio::test]
+async fn crawlers_never_leave_the_maze() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    let mut path = find_url(&text(proxy.get("/shop").await).await, "/_s/");
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..30 {
+        let resp = proxy.get(&path).await;
+        assert!(!resp.headers().contains_key("x-backend"), "{path}");
+        let html = text(resp).await;
+        path = find_url(&html[html.find("<a href").unwrap()..], "/");
+        assert!(seen.insert(path.clone()), "loop at {path}");
+    }
+    // A maze URL identifies its visitor even on a machine never seen before.
+    let other = start_proxy(start_upstream().await, None).await;
+    assert!(!other.reaches_backend(&path).await);
+}
+
+#[tokio::test]
 async fn concurrent_wordlist_scan_is_caught() {
     let proxy = start_proxy(start_upstream().await, None).await;
     let client = client(false);
     let requests = (0..200).map(|i| {
-        let uri = format!("http://{}/word{i:04}", proxy.addr).parse().unwrap();
+        let uri = format!("http://{}/word{:04}", proxy.addr, i * 77 % 200)
+            .parse()
+            .unwrap();
         client.get(uri)
     });
     let responses: Vec<_> = futures_util::stream::iter(requests)
@@ -405,7 +427,7 @@ async fn concurrent_wordlist_scan_is_caught() {
         .await;
     let real = responses
         .iter()
-        .filter(|r| r.as_ref().unwrap().headers().get("server").is_some())
+        .filter(|r| r.as_ref().unwrap().headers().contains_key("x-backend"))
         .count();
     assert!(real < 100, "{real} of 200 probes reached the backend");
     assert!(!proxy.reaches_backend("/fast").await);
@@ -448,7 +470,7 @@ async fn instruments_compressed_responses() {
             .body(Full::default())
             .unwrap();
         let resp = client(false).request(req).await.unwrap();
-        assert_eq!(resp.headers().contains_key("server"), real, "{id}");
+        assert_eq!(resp.headers().contains_key("x-backend"), real, "{id}");
     }
 }
 
@@ -485,7 +507,7 @@ async fn bypass_header_exempts_authorized_testers() {
             .body(Full::default())
             .unwrap();
         let resp = client(false).request(req).await.unwrap();
-        assert_eq!(resp.headers()["server"], "dummy/1.0");
+        assert!(resp.headers().contains_key("x-backend"));
     }
     assert!(proxy.reaches_backend("/fast").await);
 }

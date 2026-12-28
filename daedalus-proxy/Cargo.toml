@@ -32,6 +32,7 @@ daedalus-labyrinth.workspace = true
 daedalus-telemetry.workspace = true
 dotenvy.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 hickory-resolver.workspace = true
 http-body-util.workspace = true
@@ -51,5 +52,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-futures-util.workspace = true
 rcgen = "0.13"

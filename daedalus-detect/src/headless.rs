@@ -73,7 +73,10 @@ impl DetectionEngine for HeadlessEngine {
 
     async fn inspect_request(&self, ctx: &RequestContext) -> SignalVector {
         let mut signals = SignalVector::default();
-        if Self::is_honey_trap_path(&ctx.path) {
+        // Browsers label requests triggered by other sites. Without this check anyone could
+        // embed a trap URL in their own page to get our visitors flagged.
+        let cross_site = ctx.header("sec-fetch-site") == Some("cross-site");
+        if (Self::is_honey_trap_path(&ctx.path) || ctx.labyrinth_url) && !cross_site {
             signals.f_dom_trap = 1.0;
         }
         let mismatch = is_transport_mismatch(ctx);
@@ -151,6 +154,16 @@ mod tests {
         page_with_links(&engine);
         let child = engine.inspect_request(&request("GET", "/b")).await;
         assert_eq!(child.f_headless, 0.0);
+    }
+
+    #[tokio::test]
+    async fn traps_embedded_by_other_sites_are_harmless() {
+        let engine = HeadlessEngine::new(&LimitsConfig::default());
+        let mut ctx = request("GET", "/_s/x");
+        assert_eq!(engine.inspect_request(&ctx).await.f_dom_trap, 1.0);
+        ctx.headers
+            .push(("sec-fetch-site".into(), "cross-site".into()));
+        assert_eq!(engine.inspect_request(&ctx).await.f_dom_trap, 0.0);
     }
 
     #[test]

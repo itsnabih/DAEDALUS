@@ -5,9 +5,16 @@ use daedalus_core::crypto::CryptoContext;
 use daedalus_core::error::Result;
 use daedalus_core::traits::LabyrinthGenerator;
 use daedalus_core::types::{LabyrinthProfile, LabyrinthResponse, RequestContext};
+use rand::Rng;
+use rand_chacha::rand_core::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use serde_json::json;
 
-/// Synthetic minified JavaScript & `.js.map` generator embedding HMAC-signed
-/// honey-tokens encoded with the originating `actor_id` for Plane 5 attribution.
+use crate::tokens;
+use crate::world::World;
+
+/// Synthetic minified JavaScript & `.js.map` generator embedding fake internal routes and
+/// honey-tokens tied to the originating `actor_id` for Plane 5 attribution.
 pub struct PoisonedJsGenerator {
     crypto: Arc<CryptoContext>,
 }
@@ -15,6 +22,85 @@ pub struct PoisonedJsGenerator {
 impl PoisonedJsGenerator {
     pub fn new(crypto: Arc<CryptoContext>) -> Self {
         Self { crypto }
+    }
+
+    pub fn is_script_path(path: &str) -> bool {
+        let path = path.to_ascii_lowercase();
+        [".js", ".mjs", ".js.map"].iter().any(|e| path.ends_with(e))
+    }
+
+    fn bundle(&self, ctx: &RequestContext, rng: &mut ChaCha8Rng) -> String {
+        let actor = &ctx.actor_id;
+        let world = World::new(&self.crypto, actor);
+        let mut js = format!(
+            "!function(){{\"use strict\";var e={{api:\"{}\",scope:\"{}\",token:\"{}\"}},\
+             t={{accessKeyId:\"{}\",secretAccessKey:\"{}\",region:\"eu-west-1\"}},n=\"{}\";",
+            world.base,
+            world.scope,
+            tokens::jwt(&self.crypto, actor, &world.issuer, world.scope),
+            tokens::aws_access_key(&self.crypto, actor),
+            tokens::aws_secret_key(&self.crypto, actor),
+            tokens::stripe_key(&self.crypto, actor),
+        );
+        for (i, endpoint) in world.endpoints.iter().enumerate() {
+            js.push_str(&format!(
+                "function r{i}(r,o){{return fetch(\"{}{}\".replace(\"{{id}}\",r),\
+                 {{method:\"{}\",headers:{{\"X-Internal-Scope\":e.scope,\
+                 Authorization:\"Bearer \"+e.token}},body:o}})}}",
+                world.base,
+                endpoint.path,
+                endpoint.method.to_uppercase(),
+            ));
+            let (a, b): (u16, u16) = rng.gen();
+            js.push_str(&format!(
+                "function i{i}(e){{for(var t={a},n=0;n<e.length;n++)\
+                 t=(t^e.charCodeAt(n))*{b}>>>0;return t}}"
+            ));
+        }
+        let name = ctx.path.rsplit('/').next().unwrap_or("app.js");
+        js.push_str(&format!(
+            "window.__ops={{cfg:e,s3:t,pay:n,ledger:\"{}\"}}}}();\n//# sourceMappingURL={name}.map\n",
+            world.ledger
+        ));
+        js
+    }
+
+    fn source_map(&self, ctx: &RequestContext) -> String {
+        let world = World::new(&self.crypto, &ctx.actor_id);
+        let mut sources = vec!["webpack://backoffice/./src/config/internal.ts".to_string()];
+        let mut contents = vec![format!(
+            "// TODO(ops): move to vault before the public release\n\
+             export const API_BASE = \"{}\";\nexport const SCOPE = \"{}\";\n\
+             export const AWS_ACCESS_KEY_ID = \"{}\";\nexport const LEDGER = \"{}\";\n",
+            world.base,
+            world.scope,
+            tokens::aws_access_key(&self.crypto, &ctx.actor_id),
+            world.ledger,
+        )];
+        let mut resources: Vec<&str> = world.endpoints.iter().map(|e| e.resource).collect();
+        resources.dedup();
+        for resource in resources {
+            sources.push(format!("webpack://backoffice/./src/clients/{resource}.ts"));
+            let calls: String = world
+                .endpoints
+                .iter()
+                .filter(|e| e.resource == resource)
+                .map(|e| format!("request(\"{}\", `${{API_BASE}}{}`);\n", e.method, e.path))
+                .collect();
+            contents.push(format!(
+                "import {{ API_BASE }} from \"../config/internal\";\n{calls}"
+            ));
+        }
+        let name = ctx.path.rsplit('/').next().unwrap_or_default();
+        json!({
+            "version": 3,
+            "file": name.trim_end_matches(".map"),
+            "sources": sources,
+            "sourcesContent": contents,
+            "names": [],
+            "mappings": "AAAA",
+        })
+        .to_string()
     }
 }
 
@@ -27,22 +113,14 @@ impl LabyrinthGenerator for PoisonedJsGenerator {
     async fn generate(
         &self,
         ctx: &RequestContext,
-        _rng_seed: [u8; 32],
+        rng_seed: [u8; 32],
     ) -> Result<LabyrinthResponse> {
-        let canary = self
-            .crypto
-            .encode_canary(&ctx.actor_id.canonical_key(), "js_api_key");
-
-        // TODO (Phase 3): Emit realistic minified bundles and matching `.js.map`
-        // source maps containing fake internal routes, AWS/Stripe-shaped keys, and JWTs.
-        let body = format!(
-            "window.__APP_CFG={{api:\"/api/internal-debug/v2\",token:\"{}\"}};\n//# sourceMappingURL=app.bundle.js.map\n",
-            canary
-        );
-        Ok(LabyrinthResponse::new(
-            200,
-            "application/javascript; charset=utf-8",
-            body.into_bytes(),
-        ))
+        if ctx.path.to_ascii_lowercase().ends_with(".map") {
+            let map = self.source_map(ctx);
+            return Ok(LabyrinthResponse::new(200, "application/json", map));
+        }
+        let bundle = self.bundle(ctx, &mut ChaCha8Rng::from_seed(rng_seed));
+        let content_type = "application/javascript; charset=utf-8";
+        Ok(LabyrinthResponse::new(200, content_type, bundle))
     }
 }
