@@ -2,14 +2,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use chrono::Utc;
 use daedalus_core::error::{DaedalusError, Result};
 use daedalus_core::events::{EventSeverity, TtpEvent};
-use daedalus_core::types::{DefenseAction, DefenseMode, RequestContext};
+use daedalus_core::types::{DefenseAction, DefenseMode, RequestContext, ResponseSummary};
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
+use hyper::header::{HeaderMap, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,9 +21,10 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 use crate::fingerprint::FingerprintExtractor;
-use crate::html_injector::HtmlTripwireInjector;
+use crate::html_injector::{is_issued_beacon, issue_token, merge_robots_txt};
+use crate::response_tap;
 use crate::tls;
-use crate::upstream::{full_body, ConnectionInfo, ProxyBody, UpstreamProxy};
+use crate::upstream::{full_body, BodyError, ConnectionInfo, ProxyBody, UpstreamProxy};
 use crate::AppState;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -28,6 +32,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Time allowed for the TLS handshake and protocol detection (slowloris guard).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Larger request bodies are streamed without inspection.
+const MAX_INSPECTED_BODY: usize = 64 * 1024;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ROBOTS_TXT: usize = 512 * 1024;
 const H2_KEEP_ALIVE: Duration = Duration::from_secs(30);
 
 /// Plane 2 ingress server orchestrating the full 5-plane pipeline per request:
@@ -170,15 +178,8 @@ async fn handle_request(
 ) -> std::result::Result<Response<ProxyBody>, std::convert::Infallible> {
     let path = req.uri().path().to_string();
 
-    if path == "/robots.txt" {
-        return Ok(build_bytes_response(
-            200,
-            vec![(
-                "content-type".to_string(),
-                "text/plain; charset=utf-8".to_string(),
-            )],
-            HtmlTripwireInjector::robots_txt().into_bytes(),
-        ));
+    if path == "/robots.txt" && matches!(*req.method(), Method::GET | Method::HEAD) {
+        return Ok(serve_robots_txt(req, &conn, &upstream).await);
     }
 
     let headers: Vec<(String, String)> = req
@@ -199,6 +200,7 @@ async fn handle_request(
     let bypass_authenticated = state.bypass.is_authorized(&headers);
     let tcp_meta = state.tcp_meta.lookup(conn.client_ip);
     let actor_id = FingerprintExtractor::build_actor_id(conn.client_ip, ja4, &headers, None);
+    let ja4h = FingerprintExtractor::compute_ja4h(req.method().as_str(), req.version(), &headers);
 
     let bot_status = if bypass_authenticated {
         daedalus_core::BotVerificationStatus::NotBot
@@ -209,28 +211,70 @@ async fn handle_request(
             .await
     };
 
-    let ctx = RequestContext {
+    let (parts, body) = req.into_parts();
+    let (body, inspected) =
+        if bypass_authenticated || !is_inspectable(&parts.method, &parts.headers) {
+            let streamed = body.map_err(BodyError::from).boxed_unsync();
+            (streamed, Bytes::new())
+        } else {
+            match timeout(BODY_READ_TIMEOUT, body.collect()).await {
+                Ok(Ok(collected)) => {
+                    let bytes = collected.to_bytes();
+                    (full_body(bytes.clone()), bytes)
+                }
+                _ => return Ok(build_bytes_response(400, Vec::new(), Vec::new())),
+            }
+        };
+    let req = Request::from_parts(parts, body);
+
+    let ctx = Arc::new(RequestContext {
         client_ip: conn.client_ip,
         actor_id,
         method: req.method().as_str().to_string(),
-        path: path.clone(),
+        beacon_verified: is_issued_beacon(&state.crypto, &path),
+        path,
         query: req.uri().query().map(ToOwned::to_owned),
         user_agent,
         headers,
+        body: inspected,
         tcp_meta,
         bot_status,
         bypass_authenticated,
         received_at: Instant::now(),
-    };
+    });
 
     if bypass_authenticated {
-        return Ok(upstream.forward(req, &conn).await);
+        return Ok(upstream.forward(req, &conn, false).await);
     }
 
     let decision = state.detection.evaluate_request(&ctx).await;
 
     let (response, profile) = match decision.action.clone() {
-        DefenseAction::ForwardToUpstream { .. } => (upstream.forward(req, &conn).await, None),
+        // The stylesheet itself is irrelevant; it must be refetched with every page.
+        _ if ctx.beacon_verified => {
+            let headers = [("content-type", "text/css"), ("cache-control", "no-store")]
+                .map(|(k, v)| (k.to_string(), v.to_string()));
+            (build_bytes_response(200, headers.into(), Vec::new()), None)
+        }
+        DefenseAction::ForwardToUpstream {
+            inject_tripwires: false,
+            ..
+        } => (upstream.forward(req, &conn, false).await, None),
+        DefenseAction::ForwardToUpstream { .. } => {
+            let resp = upstream.forward(req, &conn, true).await;
+            let content_type = resp.headers().get(CONTENT_TYPE);
+            let summary = ResponseSummary {
+                status: resp.status().as_u16(),
+                content_type: content_type
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_ascii_lowercase),
+            };
+            state.detection.observe_response(&ctx, &summary);
+            let token = issue_token(&state.crypto, &ctx.actor_id.canonical_key());
+            let detection = Arc::clone(&state.detection);
+            let resp = response_tap::instrument(resp, Arc::clone(&ctx), detection, &token);
+            (resp, None)
+        }
         DefenseAction::ServeWasmPow { difficulty_bits } => {
             let pow = state
                 .labyrinth
@@ -274,8 +318,9 @@ async fn handle_request(
             severity,
             actor_key: ctx.actor_id.canonical_key(),
             client_ip: ctx.client_ip.to_string(),
-            method: ctx.method,
-            path: ctx.path,
+            ja4h,
+            method: ctx.method.clone(),
+            path: ctx.path.clone(),
             mode: decision.mode,
             score: decision.score,
             signals: decision.signals,
@@ -285,6 +330,51 @@ async fn handle_request(
         .await;
 
     Ok(response)
+}
+
+/// Whether a request body is small and structured enough to buffer for detection.
+fn is_inspectable(method: &Method, headers: &HeaderMap) -> bool {
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let is_structured = text(CONTENT_TYPE)
+        .is_some_and(|c| c.contains("json") || c.starts_with("application/x-www-form-urlencoded"));
+    let is_small = text(CONTENT_LENGTH)
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|len| len <= MAX_INSPECTED_BODY);
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) && is_structured
+        && is_small
+        && !headers.contains_key(CONTENT_ENCODING)
+}
+
+/// The site's own `robots.txt` extended with the trap rules.
+async fn serve_robots_txt(
+    req: Request<Incoming>,
+    conn: &ConnectionInfo,
+    upstream: &UpstreamProxy,
+) -> Response<ProxyBody> {
+    let mut plain = Request::new(full_body(""));
+    *plain.uri_mut() = req.uri().clone();
+    for name in [hyper::header::HOST, hyper::header::USER_AGENT] {
+        if let Some(value) = req.headers().get(&name) {
+            plain.headers_mut().insert(name, value.clone());
+        }
+    }
+    let resp = upstream.forward(plain, conn, true).await;
+    let original = if resp.status() == StatusCode::OK {
+        let body = Limited::new(resp.into_body(), MAX_ROBOTS_TXT).collect();
+        let bytes = body.await.map(|b| b.to_bytes()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        String::new()
+    };
+    let content_type = "text/plain; charset=utf-8".to_string();
+    build_bytes_response(
+        200,
+        vec![("content-type".to_string(), content_type)],
+        merge_robots_txt(&original).into_bytes(),
+    )
 }
 
 fn build_bytes_response(

@@ -395,6 +395,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "hex",
  "hmac",
@@ -410,9 +411,10 @@ name = "daedalus-detect"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "daedalus-core",
  "moka",
- "tracing",
+ "tokio",
 ]
 
 [[package]]
@@ -454,6 +456,7 @@ dependencies = [
  "daedalus-labyrinth",
  "daedalus-telemetry",
  "dotenvy",
+ "flate2",
  "futures-util",
  "hex",
  "hickory-resolver",
@@ -466,6 +469,8 @@ dependencies = [
  "moka",
  "rcgen",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2",
  "tokio",
  "tokio-rustls",

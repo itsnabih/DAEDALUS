@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 /// Composite identity to track actors across rotating IPs or shared NATs.
@@ -61,21 +62,47 @@ pub struct RequestContext {
     pub query: Option<String>,
     pub user_agent: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// Small JSON or form bodies only; empty when the body is streamed uninspected.
+    pub body: Bytes,
     pub tcp_meta: Option<TcpMeta>,
     pub bot_status: BotVerificationStatus,
     pub bypass_authenticated: bool,
+    /// The request fetches a CSS beacon URL issued by this server.
+    pub beacon_verified: bool,
     pub received_at: Instant,
 }
 
-/// Lightweight summary of an upstream response fed back into Plane 3 observers
-/// (e.g., RMC token correlation and Anti-BOLA outbound ID harvesting).
+impl RequestContext {
+    /// First value of a header; `name` must be lowercase.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let found = self.headers.iter().find(|(k, _)| k == name);
+        found.map(|(_, v)| v.as_str())
+    }
+}
+
+/// Head of an upstream response, fed back into Plane 3 observers before it is released.
 #[derive(Debug, Clone, Default)]
 pub struct ResponseSummary {
     pub status: u16,
     pub content_type: Option<String>,
-    pub body_len: usize,
-    pub extracted_tokens: Vec<String>,
-    pub harvested_id_hashes: Vec<u64>,
+}
+
+impl ResponseSummary {
+    pub fn is_html(&self) -> bool {
+        let content_type = self.content_type.as_deref();
+        content_type.is_some_and(|c| c.starts_with("text/html"))
+    }
+}
+
+/// Facts extracted from one streamed chunk of an upstream response body.
+#[derive(Debug, Clone, Default)]
+pub struct BodyFacts {
+    /// Hashes of resource IDs handed to the client (Anti-BOLA provenance).
+    pub id_hashes: Vec<u64>,
+    /// Hashes of same-site link paths on a page carrying the CSS beacon.
+    pub link_hashes: Vec<u64>,
+    /// Words from JSON error responses (Response-to-Mutation Correlation).
+    pub error_tokens: Vec<String>,
 }
 
 /// Continuous threat-score defense tiers.

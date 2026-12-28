@@ -4,18 +4,51 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use daedalus_core::error::{DaedalusError, Result};
-use http_body_util::combinators::BoxBody;
+use daedalus_detect::extract::is_static_asset;
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, COOKIE, HOST, UPGRADE};
+use hyper::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONNECTION, COOKIE, HOST, UPGRADE,
+};
 use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::sync::OwnedSemaphorePermit;
 
-/// Streaming body returned to clients (either piped from upstream or synthesized).
-pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+/// Failure while streaming a body. Concrete rather than boxed: rustc cannot prove futures
+/// holding `Box<dyn Error>` bodies to be `Send`.
+#[derive(Debug)]
+pub struct BodyError(String);
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BodyError {}
+
+impl From<hyper::Error> for BodyError {
+    fn from(err: hyper::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+impl From<std::io::Error> for BodyError {
+    fn from(err: std::io::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+impl From<DaedalusError> for BodyError {
+    fn from(err: DaedalusError) -> Self {
+        Self(err.to_string())
+    }
+}
+
+/// Streaming request or response body (either piped through or synthesized).
+pub type ProxyBody = UnsyncBoxBody<Bytes, BodyError>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -46,7 +79,7 @@ const UNTRUSTED_FORWARDING: &[&str] = &[
 pub fn full_body(bytes: impl Into<Bytes>) -> ProxyBody {
     Full::new(bytes.into())
         .map_err(|never| match never {})
-        .boxed()
+        .boxed_unsync()
 }
 
 fn plain_response(status: StatusCode) -> Response<ProxyBody> {
@@ -70,14 +103,11 @@ pub struct ConnectionInfo {
 
 /// Streaming reverse proxy to `upstream_addr`. Accepts HTTP/1.1 and HTTP/2 requests and
 /// forwards them over a pooled HTTP/1.1 client without buffering bodies.
-///
-/// TODO (Phase 2): Hook `HtmlTripwireInjector` (`lol_html`) for `text/html` responses
-/// and outbound JSON ID harvesting for `StateGraphEngine` (`application/json`).
 pub struct UpstreamProxy {
     base: String,
     /// Bypass credential header; removed so the secret never reaches the backend.
     bypass_header: Option<HeaderName>,
-    client: Client<HttpConnector, Incoming>,
+    client: Client<HttpConnector, ProxyBody>,
 }
 
 impl UpstreamProxy {
@@ -98,10 +128,12 @@ impl UpstreamProxy {
     }
 
     /// Forward `req` upstream and stream the response back. Failures become 502/504.
+    /// With `inspect`, the upstream is only offered encodings `response_tap` can read.
     pub async fn forward(
         &self,
-        mut req: Request<Incoming>,
+        mut req: Request<ProxyBody>,
         conn: &ConnectionInfo,
+        inspect: bool,
     ) -> Response<ProxyBody> {
         if req.method() == Method::CONNECT {
             return plain_response(StatusCode::METHOD_NOT_ALLOWED);
@@ -114,6 +146,9 @@ impl UpstreamProxy {
         let Ok(uri) = format!("{}{}", self.base, path).parse::<Uri>() else {
             return plain_response(StatusCode::BAD_REQUEST);
         };
+        if inspect && !is_static_asset(req.uri().path()) {
+            limit_encodings(req.headers_mut());
+        }
         self.prepare_request_headers(&mut req, conn, upgrade.as_ref());
         *req.uri_mut() = uri;
         *req.version_mut() = Version::HTTP_11;
@@ -157,12 +192,12 @@ impl UpstreamProxy {
 
         // hyper picks the wire version from the downstream connection.
         *resp.version_mut() = Version::HTTP_11;
-        resp.map(|body| body.boxed())
+        resp.map(|body| body.map_err(BodyError::from).boxed_unsync())
     }
 
     fn prepare_request_headers(
         &self,
-        req: &mut Request<Incoming>,
+        req: &mut Request<ProxyBody>,
         conn: &ConnectionInfo,
         upgrade: Option<&HeaderValue>,
     ) {
@@ -251,6 +286,22 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     for name in HOP_BY_HOP {
         headers.remove(*name);
     }
+}
+
+/// Reduce `Accept-Encoding` to gzip if the client supports it, else to identity.
+fn limit_encodings(headers: &mut HeaderMap) {
+    let gzip = headers
+        .get_all(ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|coding| {
+            let coding = coding.replace(' ', "").to_ascii_lowercase();
+            let (name, q) = coding.split_once(";q=").unwrap_or((&coding, "1"));
+            name == "gzip" && q.parse::<f32>().is_ok_and(|q| q > 0.0)
+        });
+    let value = if gzip { "gzip" } else { "identity" };
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static(value));
 }
 
 /// HTTP/2 may split `Cookie` into several fields; HTTP/1.1 needs one (RFC 9113 §8.2.3).

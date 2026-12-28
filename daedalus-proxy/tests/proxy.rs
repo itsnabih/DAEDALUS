@@ -1,6 +1,7 @@
 //! End-to-end checks of the Phase 1 transparent proxy against a dummy upstream.
 
 use std::convert::Infallible;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,6 +11,9 @@ use daedalus_core::config::DaedalusConfig;
 use daedalus_core::crypto::CryptoContext;
 use daedalus_proxy::ingress::IngressServer;
 use daedalus_proxy::AppState;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -60,12 +64,43 @@ async fn upstream(mut req: Request<Incoming>) -> Result<Response<Body>, Infallib
             }
             builder.body(Full::from(dump).boxed())
         }
+        "/shop" => {
+            let page = "<html><head><title>s</title></head><body><a href=\"/p/1\">1</a>\
+                <a href=\"/p/2\">2</a><a href=\"/p/3\">3</a></body></html>";
+            let builder = builder.header("content-type", "text/html");
+            compressed(&req, builder, page)
+        }
+        "/api/orders" => {
+            let builder = builder.header("content-type", "application/json");
+            compressed(&req, builder, r#"[{"id":1},{"id":2}]"#)
+        }
+        "/robots.txt" => builder.body(Full::from("User-agent: X\nDisallow: /x\n").boxed()),
+        path if path.starts_with("/p/") || path.starts_with("/orders/") => {
+            builder.body(Full::from("item").boxed())
+        }
         _ => builder
             .status(404)
             .header("content-type", "application/json")
             .body(Full::from(r#"{"error":"nope"}"#).boxed()),
     }
     .unwrap())
+}
+
+/// Compress `text` whenever the proxy still offers gzip.
+fn compressed(
+    req: &Request<Incoming>,
+    builder: hyper::http::response::Builder,
+    text: &'static str,
+) -> hyper::http::Result<Response<Body>> {
+    let accepts = req.headers().get("accept-encoding");
+    if accepts.is_none_or(|v| v != "gzip") {
+        return builder.body(Full::from(text).boxed());
+    }
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(text.as_bytes()).unwrap();
+    builder
+        .header("content-encoding", "gzip")
+        .body(Full::from(gz.finish().unwrap()).boxed())
 }
 
 async fn start_upstream() -> SocketAddr {
@@ -305,16 +340,166 @@ async fn terminates_tls_with_http2_and_records_ja4() {
     panic!("JA4 missing from telemetry");
 }
 
+impl Proxy {
+    async fn get(&self, path: &str) -> Response<Incoming> {
+        let uri = format!("http://{}{path}", self.addr).parse().unwrap();
+        client(false).get(uri).await.unwrap()
+    }
+
+    /// Whether `path` is still answered by the real backend.
+    async fn reaches_backend(&self, path: &str) -> bool {
+        let resp = self.get(path).await;
+        resp.headers()
+            .get("server")
+            .is_some_and(|v| v == "dummy/1.0")
+    }
+}
+
+/// The URL starting with `prefix` inside `html`.
+fn find_url(html: &str, prefix: &str) -> String {
+    let start = html.find(prefix).expect("tripwire must be injected");
+    html[start..].split('"').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn honey_link_flips_the_session_silently() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    let html = text(proxy.get("/shop").await).await;
+    assert!(proxy.reaches_backend("/fast").await);
+    let trap = proxy.get(&find_url(&html, "/_s/")).await;
+    assert_eq!(trap.status(), 200);
+    assert!(trap.headers().get("server").is_none());
+    assert!(!proxy.reaches_backend("/fast").await);
+}
+
+#[tokio::test]
+async fn browsers_pass_while_beaconless_crawlers_are_caught() {
+    let upstream = start_upstream().await;
+    let browser = start_proxy(upstream, None).await;
+    let html = text(browser.get("/shop").await).await;
+    let beacon = browser.get(&find_url(&html, "/_b/")).await;
+    assert_eq!(beacon.headers()["content-type"], "text/css");
+    for page in ["/p/1", "/p/2", "/p/3", "/shop"] {
+        assert!(browser.reaches_backend(page).await, "{page}");
+    }
+
+    let crawler = start_proxy(upstream, None).await;
+    text(crawler.get("/shop").await).await;
+    for page in ["/p/1", "/p/2", "/p/3"] {
+        crawler.get(page).await;
+    }
+    assert!(!crawler.reaches_backend("/shop").await);
+}
+
+#[tokio::test]
+async fn concurrent_wordlist_scan_is_caught() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    let client = client(false);
+    let requests = (0..200).map(|i| {
+        let uri = format!("http://{}/word{i:04}", proxy.addr).parse().unwrap();
+        client.get(uri)
+    });
+    let responses: Vec<_> = futures_util::stream::iter(requests)
+        .buffered(20)
+        .collect()
+        .await;
+    let real = responses
+        .iter()
+        .filter(|r| r.as_ref().unwrap().headers().get("server").is_some())
+        .count();
+    assert!(real < 100, "{real} of 200 probes reached the backend");
+    assert!(!proxy.reaches_backend("/fast").await);
+}
+
+#[tokio::test]
+async fn enumerating_unissued_ids_is_caught() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    text(proxy.get("/api/orders").await).await;
+    for id in [1, 2, 1, 2] {
+        assert!(proxy.reaches_backend(&format!("/orders/{id}")).await);
+    }
+    for id in [900, 901] {
+        proxy.get(&format!("/orders/{id}")).await;
+    }
+    assert!(!proxy.reaches_backend("/orders/1").await);
+}
+
+#[tokio::test]
+async fn instruments_compressed_responses() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    for (path, marker) in [("/shop", "/_b/"), ("/api/orders", r#"{"id":2}]"#)] {
+        let req = Request::get(format!("http://{}{path}", proxy.addr))
+            .header("accept-encoding", "br, gzip;q=0.8")
+            .body(Full::default())
+            .unwrap();
+        let resp = client(false).request(req).await.unwrap();
+        assert_eq!(resp.headers()["content-encoding"], "gzip");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let mut plain = String::new();
+        GzDecoder::new(&body[..])
+            .read_to_string(&mut plain)
+            .unwrap();
+        assert!(plain.contains(marker), "{plain}");
+    }
+    // IDs inside the compressed JSON were harvested: unknown ones now stand out.
+    for (id, real) in [("1", true), ("900", true), ("901", false)] {
+        let req = Request::get(format!("http://{}/orders/{id}", proxy.addr))
+            .header("accept-encoding", "gzip")
+            .body(Full::default())
+            .unwrap();
+        let resp = client(false).request(req).await.unwrap();
+        assert_eq!(resp.headers().contains_key("server"), real, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn keeps_the_sites_robots_txt() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    let robots = text(proxy.get("/robots.txt").await).await;
+    assert!(
+        robots.starts_with("User-agent: X\nDisallow: /_s/\n"),
+        "{robots}"
+    );
+    assert!(robots.contains("Disallow: /x\n"));
+    assert!(robots.contains("User-agent: *\nDisallow: /_s/\n"));
+}
+
+#[tokio::test]
+async fn inspected_request_bodies_arrive_intact() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    let json = r#"{"name":"x","note":"\u00e9"}"#;
+    let req = Request::post(format!("http://{}/echo", proxy.addr))
+        .header("content-type", "application/json")
+        .body(Full::from(json))
+        .unwrap();
+    assert_eq!(text(client(false).request(req).await.unwrap()).await, json);
+}
+
+#[tokio::test]
+async fn bypass_header_exempts_authorized_testers() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    let secret = proxy.state.crypto.sign_token(b"daedalus-internal-bypass");
+    for _ in 0..3 {
+        let req = Request::get(format!("http://{}/_s/x", proxy.addr))
+            .header("x-daedalus-bypass", &secret)
+            .body(Full::default())
+            .unwrap();
+        let resp = client(false).request(req).await.unwrap();
+        assert_eq!(resp.headers()["server"], "dummy/1.0");
+    }
+    assert!(proxy.reaches_backend("/fast").await);
+}
+
 /// Phase 1 acceptance: added latency below 2 ms.
 /// Run with `cargo test --release -p daedalus-proxy -- --ignored`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "timing-sensitive; run in release mode"]
 async fn latency_overhead_below_2ms() {
-    async fn sample(addr: SocketAddr) -> Vec<Duration> {
+    async fn sample(addr: SocketAddr, path: &str) -> Vec<Duration> {
         let client = client(false);
         let mut times = Vec::new();
         for i in 0..5500 {
-            let uri = format!("http://{addr}/fast").parse().unwrap();
+            let uri = format!("http://{addr}{path}").parse().unwrap();
             let start = Instant::now();
             text(client.get(uri).await.unwrap()).await;
             if i >= 500 {
@@ -326,9 +511,14 @@ async fn latency_overhead_below_2ms() {
     }
     let upstream = start_upstream().await;
     let proxy = start_proxy(upstream, None).await;
-    let direct = sample(upstream).await;
-    let proxied = sample(proxy.addr).await;
-    for (name, pct) in [("p50", 50), ("p99", 99)] {
+    for (path, name, pct) in [
+        ("/fast", "plain p50", 50),
+        ("/fast", "plain p99", 99),
+        ("/shop", "html p50", 50),
+        ("/shop", "html p99", 99),
+    ] {
+        let direct = sample(upstream, path).await;
+        let proxied = sample(proxy.addr, path).await;
         let at = |v: &[Duration]| v[v.len() * pct / 100];
         let overhead = at(&proxied).saturating_sub(at(&direct));
         println!(

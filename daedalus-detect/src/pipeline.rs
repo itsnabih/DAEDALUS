@@ -5,7 +5,7 @@ use daedalus_core::config::{LimitsConfig, ScoringConfig};
 use daedalus_core::scoring::{ScoringEngine, ThreatScoreState};
 use daedalus_core::traits::DetectionEngine;
 use daedalus_core::types::{
-    ActorId, DefenseAction, DefenseMode, RequestContext, ResponseSummary, SignalVector,
+    ActorId, BodyFacts, DefenseAction, DefenseMode, RequestContext, ResponseSummary, SignalVector,
 };
 use moka::sync::Cache;
 
@@ -51,6 +51,19 @@ impl DetectionPipeline {
     pub async fn evaluate_request(&self, ctx: &RequestContext) -> DetectionDecision {
         let mut combined = SignalVector::default();
 
+        // Verified crawlers bypass Planes 3 and 4 entirely (Blueprint §5).
+        if ctx.bot_status.is_verified_official() {
+            return DetectionDecision {
+                mode: DefenseMode::TransparentPass,
+                score: 0.0,
+                signals: combined,
+                action: DefenseAction::ForwardToUpstream {
+                    inject_tripwires: false,
+                    harvest_ids: false,
+                },
+            };
+        }
+
         if matches!(
             ctx.bot_status,
             daedalus_core::BotVerificationStatus::Spoofed(_)
@@ -71,34 +84,31 @@ impl DetectionPipeline {
                 let mut state = existing
                     .map(|entry| entry.into_value())
                     .unwrap_or_else(|| ThreatScoreState::new(ctx.received_at));
-                self.scoring.update(
-                    &mut state,
-                    &combined,
-                    ctx.received_at,
-                    ctx.bot_status.is_verified_official(),
-                );
+                self.scoring
+                    .update(&mut state, &combined, ctx.received_at, false);
                 state
             })
             .into_value();
-        let (mode, score) = (state.mode, state.score);
-
-        let action = self
-            .scoring
-            .select_action(score, mode, &combined, self.default_trickle_ms);
 
         DetectionDecision {
-            mode,
-            score,
+            mode: state.mode,
+            score: state.score,
             signals: combined,
-            action,
+            action: self.scoring.select_action(&state, self.default_trickle_ms),
         }
     }
 
-    /// Feed an upstream response summary back into stateful detectors
-    /// (`rmc`, `state_graph`, `fuzzer` 404 tracking).
-    pub async fn observe_response(&self, ctx: &RequestContext, resp: &ResponseSummary) {
+    /// Feed an upstream response head back into the stateful detectors.
+    pub fn observe_response(&self, ctx: &RequestContext, resp: &ResponseSummary) {
         for engine in &self.engines {
-            engine.observe_response(ctx, resp).await;
+            engine.observe_response(ctx, resp);
+        }
+    }
+
+    /// Feed facts from a streamed response chunk back into the stateful detectors.
+    pub fn observe_body(&self, ctx: &RequestContext, facts: &BodyFacts) {
+        for engine in &self.engines {
+            engine.observe_body(ctx, facts);
         }
     }
 }

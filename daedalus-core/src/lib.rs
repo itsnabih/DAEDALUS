@@ -18,6 +18,6 @@ pub use traits::{
     BotVerifier, DetectionEngine, LabyrinthGenerator, TcpMetaProvider, TelemetrySink,
 };
 pub use types::{
-    ActorId, BotVerificationStatus, DefenseAction, DefenseMode, LabyrinthProfile,
+    ActorId, BodyFacts, BotVerificationStatus, DefenseAction, DefenseMode, LabyrinthProfile,
     LabyrinthResponse, RequestContext, ResponseSummary, SignalVector, TcpMeta,
 };

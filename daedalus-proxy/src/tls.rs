@@ -9,9 +9,10 @@ use bytes::{Buf, Bytes, BytesMut};
 use daedalus_core::error::{DaedalusError, Result};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_rustls::TlsAcceptor;
+
+use crate::fingerprint::hash12;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Upper bound on bytes buffered while waiting for a complete ClientHello.
@@ -198,13 +199,6 @@ fn u16_list(bytes: &[u8]) -> Vec<u16> {
 fn hex_list(values: &[u16]) -> String {
     let parts: Vec<String> = values.iter().map(|v| format!("{v:04x}")).collect();
     parts.join(",")
-}
-
-fn hash12(input: &str) -> String {
-    if input.is_empty() {
-        return "0".repeat(12);
-    }
-    hex::encode(&Sha256::digest(input.as_bytes())[..6])
 }
 
 /// JA4 TLS client fingerprint of a ClientHello body (FoxIO specification).

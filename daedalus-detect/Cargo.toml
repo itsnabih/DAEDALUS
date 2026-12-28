@@ -10,4 +10,7 @@ description = "Plane 3 multi-engine detection pipeline (AI cadence, RMC, Anti-BO
 async-trait.workspace = true
 daedalus-core.workspace = true
 moka.workspace = true
-tracing.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+tokio.workspace = true

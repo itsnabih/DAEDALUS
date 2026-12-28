@@ -1,83 +1,177 @@
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use daedalus_core::config::VerifiedBotsConfig;
 use daedalus_core::traits::BotVerifier;
 use daedalus_core::types::BotVerificationStatus;
+use hickory_resolver::error::{ResolveError, ResolveErrorKind};
+use hickory_resolver::TokioAsyncResolver;
+use ip_network::IpNetwork;
 use ip_network_table::IpNetworkTable;
 use moka::future::Cache;
+use serde::Deserialize;
 
-const CLAIMED_BOT_TOKENS: &[&str] = &["Googlebot", "Bingbot", "Applebot"];
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PTR_NAMES: usize = 4;
+
+/// Crawler names with a snapshot of the address ranges their operators publish. Addresses
+/// missing from an ageing snapshot are still verified through FCrDNS.
+const CRAWLERS: &[(&str, &str)] = &[
+    ("Googlebot", include_str!("crawler_ranges/googlebot.json")),
+    ("Bingbot", include_str!("crawler_ranges/bingbot.json")),
+    ("Applebot", include_str!("crawler_ranges/applebot.json")),
+];
+
+#[derive(Deserialize)]
+struct RangeFile {
+    prefixes: Vec<RangeEntry>,
+}
+
+#[derive(Deserialize)]
+struct RangeEntry {
+    #[serde(alias = "ipv4Prefix", alias = "ipv6Prefix")]
+    prefix: String,
+}
+
+/// DNS queries needed for FCrDNS. An empty list means the name does not exist; an error
+/// means the answer is unknown.
+#[async_trait]
+pub trait ReverseDns: Send + Sync {
+    async fn names(&self, ip: IpAddr) -> Result<Vec<String>, ResolveError>;
+    async fn addresses(&self, name: &str) -> Result<Vec<IpAddr>, ResolveError>;
+}
+
+fn empty_if_missing<T>(result: Result<Vec<T>, ResolveError>) -> Result<Vec<T>, ResolveError> {
+    match result {
+        Err(e) if matches!(e.kind(), ResolveErrorKind::NoRecordsFound { .. }) => Ok(Vec::new()),
+        other => other,
+    }
+}
+
+#[async_trait]
+impl ReverseDns for TokioAsyncResolver {
+    async fn names(&self, ip: IpAddr) -> Result<Vec<String>, ResolveError> {
+        let found = self.reverse_lookup(ip).await;
+        empty_if_missing(found.map(|l| l.iter().map(|ptr| ptr.0.to_utf8()).collect()))
+    }
+
+    async fn addresses(&self, name: &str) -> Result<Vec<IpAddr>, ResolveError> {
+        let found = self.lookup_ip(name).await;
+        empty_if_missing(found.map(|l| l.iter().collect()))
+    }
+}
 
 /// Verified Crawler Fast-Pass (Plane 2):
-/// Combines an official crawler CIDR table (`ip_network_table`) with async
-/// FCrDNS (`PTR -> A/AAAA`) cached for 24 hours in `moka`.
+/// Combines the operators' published CIDR ranges with async FCrDNS
+/// (`PTR -> A/AAAA`) cached for 24 hours in `moka`.
 pub struct VerifiedBotChecker {
-    enable_fcrdns: bool,
     allowed_suffixes: Vec<String>,
-    _cidr_table: IpNetworkTable<String>,
-    cache: Cache<IpAddr, BotVerificationStatus>,
+    ranges: IpNetworkTable<&'static str>,
+    dns: Option<Arc<dyn ReverseDns>>,
+    cache: Cache<(IpAddr, &'static str), BotVerificationStatus>,
 }
 
 impl VerifiedBotChecker {
     pub fn new(config: &VerifiedBotsConfig) -> Self {
-        let cache = Cache::builder()
-            .max_capacity(50_000)
-            .time_to_live(Duration::from_secs(config.cache_ttl_secs))
-            .build();
+        let dns = config.enable_fcrdns.then(|| {
+            TokioAsyncResolver::tokio_from_system_conf()
+                .inspect_err(
+                    |err| tracing::warn!(error = %err, "no system DNS resolver; FCrDNS disabled"),
+                )
+                .ok()
+                .map(|resolver| Arc::new(resolver) as Arc<dyn ReverseDns>)
+        });
+        Self::with_dns(config, dns.flatten())
+    }
 
-        // TODO (Phase 2): Load official Googlebot/Bingbot/Applebot IP prefixes
-        // into `_cidr_table` (via embedded JSON snapshot or periodic refresh).
+    pub fn with_dns(config: &VerifiedBotsConfig, dns: Option<Arc<dyn ReverseDns>>) -> Self {
+        let mut ranges = IpNetworkTable::new();
+        for (name, json) in CRAWLERS {
+            let file: RangeFile =
+                serde_json::from_str(json).expect("embedded crawler ranges are valid JSON");
+            for entry in file.prefixes {
+                let network: IpNetwork = entry
+                    .prefix
+                    .parse()
+                    .expect("embedded crawler ranges are valid CIDRs");
+                ranges.insert(network, *name);
+            }
+        }
         Self {
-            enable_fcrdns: config.enable_fcrdns,
-            allowed_suffixes: config.allowed_suffixes.clone(),
-            _cidr_table: IpNetworkTable::new(),
-            cache,
+            allowed_suffixes: config
+                .allowed_suffixes
+                .iter()
+                .map(|s| format!(".{}", s.trim_start_matches('.').to_ascii_lowercase()))
+                .collect(),
+            ranges,
+            dns,
+            cache: Cache::builder()
+                .max_capacity(50_000)
+                .time_to_live(Duration::from_secs(config.cache_ttl_secs))
+                .build(),
         }
     }
 
     fn claimed_bot(user_agent: Option<&str>) -> Option<&'static str> {
         // Case-insensitive: Bing's real User-Agent says `bingbot`.
         let ua = user_agent?.to_ascii_lowercase();
-        CLAIMED_BOT_TOKENS
+        CRAWLERS
             .iter()
-            .copied()
-            .find(|tok| ua.contains(&tok.to_ascii_lowercase()))
+            .map(|(name, _)| *name)
+            .find(|name| ua.contains(&name.to_ascii_lowercase()))
     }
 
     pub fn is_allowed_suffix(&self, hostname: &str) -> bool {
         let lower = hostname.trim_end_matches('.').to_ascii_lowercase();
-        self.allowed_suffixes
-            .iter()
-            .any(|suffix| lower.ends_with(&suffix.to_ascii_lowercase()))
+        self.allowed_suffixes.iter().any(|s| lower.ends_with(s))
+    }
+
+    /// Forward-confirmed reverse DNS: a name under an allowed suffix resolving back to `ip`.
+    async fn fcrdns(&self, dns: &dyn ReverseDns, ip: IpAddr) -> Result<bool, ResolveError> {
+        for name in dns.names(ip).await?.into_iter().take(MAX_PTR_NAMES) {
+            if self.is_allowed_suffix(&name) && dns.addresses(&name).await?.contains(&ip) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
 #[async_trait]
 impl BotVerifier for VerifiedBotChecker {
     async fn verify(&self, ip: IpAddr, user_agent: Option<&str>) -> BotVerificationStatus {
-        let Some(bot_name) = Self::claimed_bot(user_agent) else {
+        let Some(bot) = Self::claimed_bot(user_agent) else {
             return BotVerificationStatus::NotBot;
         };
-
-        if let Some(cached) = self.cache.get(&ip).await {
-            return cached;
+        if self
+            .ranges
+            .longest_match(ip)
+            .is_some_and(|(_, name)| *name == bot)
+        {
+            return BotVerificationStatus::VerifiedOfficial(bot.to_string());
         }
-
-        if !self.enable_fcrdns {
+        let Some(dns) = &self.dns else {
             return BotVerificationStatus::Unchecked;
-        }
+        };
 
-        // TODO (Phase 2):
-        // 1. Check `_cidr_table.longest_match(ip)`.
-        // 2. Run async FCrDNS via `hickory_resolver::TokioAsyncResolver`:
-        //    PTR(ip) -> verify `is_allowed_suffix` -> forward A/AAAA == ip.
-        // 3. Return `VerifiedOfficial` on success, `Spoofed` on mismatch, and cache result.
-        let status = BotVerificationStatus::Unchecked;
-        tracing::debug!(%ip, bot_name, "FCrDNS verification pending Phase 2 implementation");
-        self.cache.insert(ip, status.clone()).await;
-        status
+        // Only definite answers are cached: a DNS outage must not brand a crawler as fake.
+        let lookup = async {
+            match tokio::time::timeout(DNS_TIMEOUT, self.fcrdns(dns.as_ref(), ip)).await {
+                Ok(Ok(true)) => Ok(BotVerificationStatus::VerifiedOfficial(bot.to_string())),
+                Ok(Ok(false)) => Ok(BotVerificationStatus::Spoofed(bot.to_string())),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err("timed out".to_string()),
+            }
+        };
+        match self.cache.try_get_with((ip, bot), lookup).await {
+            Ok(status) => status,
+            Err(err) => {
+                tracing::warn!(%ip, bot, error = %err, "crawler verification inconclusive");
+                BotVerificationStatus::Unchecked
+            }
+        }
     }
 }
 
@@ -85,10 +179,51 @@ impl BotVerifier for VerifiedBotChecker {
 mod tests {
     use super::*;
 
+    const BING: &str = "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)";
+
+    /// `(PTR name, addresses that name resolves to)`; `None` simulates an outage.
+    struct FakeDns(Option<(&'static str, Vec<IpAddr>)>);
+
+    #[async_trait]
+    impl ReverseDns for FakeDns {
+        async fn names(&self, _ip: IpAddr) -> Result<Vec<String>, ResolveError> {
+            match &self.0 {
+                Some((name, _)) => Ok(vec![name.to_string()]),
+                None => Err(ResolveErrorKind::Timeout.into()),
+            }
+        }
+
+        async fn addresses(&self, _name: &str) -> Result<Vec<IpAddr>, ResolveError> {
+            Ok(self.0.as_ref().map(|r| r.1.clone()).unwrap_or_default())
+        }
+    }
+
+    async fn check(ip: &str, dns: Option<(&'static str, Vec<IpAddr>)>) -> BotVerificationStatus {
+        let config = VerifiedBotsConfig::default();
+        let checker = VerifiedBotChecker::with_dns(&config, Some(Arc::new(FakeDns(dns))));
+        checker.verify(ip.parse().unwrap(), Some(BING)).await
+    }
+
+    #[tokio::test]
+    async fn verifies_by_range_then_fcrdns() {
+        let verified = BotVerificationStatus::VerifiedOfficial("Bingbot".into());
+        let spoofed = BotVerificationStatus::Spoofed("Bingbot".into());
+        let ip = "192.0.2.9";
+        let own: Vec<IpAddr> = vec![ip.parse().unwrap()];
+
+        assert_eq!(check("157.55.39.1", None).await, verified);
+        let real = Some(("msnbot.search.msn.com.", own.clone()));
+        assert_eq!(check(ip, real).await, verified);
+        let forged_ptr = Some(("msnbot.search.msn.com.", vec![]));
+        assert_eq!(check(ip, forged_ptr).await, spoofed);
+        let lookalike = Some(("evilsearch.msn.com.", own));
+        assert_eq!(check(ip, lookalike).await, spoofed);
+        assert_eq!(check(ip, None).await, BotVerificationStatus::Unchecked);
+    }
+
     #[test]
     fn claimed_bot_ignores_case() {
-        let ua = "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)";
-        assert_eq!(VerifiedBotChecker::claimed_bot(Some(ua)), Some("Bingbot"));
+        assert_eq!(VerifiedBotChecker::claimed_bot(Some(BING)), Some("Bingbot"));
         assert_eq!(VerifiedBotChecker::claimed_bot(Some("curl/8")), None);
     }
 }

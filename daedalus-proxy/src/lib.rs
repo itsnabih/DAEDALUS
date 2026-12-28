@@ -7,6 +7,7 @@ pub mod fingerprint;
 pub mod html_injector;
 pub mod ingress;
 pub mod mimicry;
+pub mod response_tap;
 pub mod tls;
 pub mod upstream;
 pub mod verified_bots;

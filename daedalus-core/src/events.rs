@@ -19,6 +19,7 @@ pub struct TtpEvent {
     pub severity: EventSeverity,
     pub actor_key: String,
     pub client_ip: String,
+    pub ja4h: String,
     pub method: String,
     pub path: String,
     pub mode: DefenseMode,

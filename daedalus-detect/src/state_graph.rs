@@ -1,39 +1,53 @@
 use std::collections::HashSet;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use daedalus_core::config::LimitsConfig;
 use daedalus_core::traits::DetectionEngine;
-use daedalus_core::types::{RequestContext, ResponseSummary, SignalVector};
-use moka::sync::Cache;
+use daedalus_core::types::{BodyFacts, RequestContext, SignalVector};
+
+use crate::actor_map::ActorMap;
+use crate::extract::{ids_in_body, ids_in_url};
 
 /// 3C: Semantic State-Graph / Anti-BOLA Provenance Engine.
 ///
-/// Harvests 64-bit hashes of emitted resource IDs (`id`, `*_id`, `uuid`,
-/// `account_*`, `doc_*`) from upstream JSON responses and verifies that inbound
-/// mutations/ID lookups only reference IDs previously emitted to that session.
+/// Records 64-bit hashes of resource IDs the server emitted to an actor and flags
+/// requests that reference an ID the server never handed out.
+///
+/// To avoid punishing legitimate traffic, nothing is flagged before the server emitted a
+/// first ID (bookmarks, deep links) or once the capped set overflowed (provenance is then
+/// incomplete), and each unknown ID counts once (page reloads).
 pub struct StateGraphEngine {
-    provenance: Cache<String, HashSet<u64>>,
-    max_ids_per_session: usize,
+    actors: ActorMap<State>,
+    max_ids: usize,
+}
+
+#[derive(Default)]
+struct State {
+    known: HashSet<u64>,
+    overflowed: bool,
+}
+
+impl State {
+    /// Returns whether `id` was new.
+    fn learn(&mut self, id: u64, max: usize) -> bool {
+        if self.known.contains(&id) {
+            return false;
+        }
+        if self.known.len() < max {
+            self.known.insert(id);
+        } else {
+            self.overflowed = true;
+        }
+        true
+    }
 }
 
 impl StateGraphEngine {
     pub fn new(limits: &LimitsConfig) -> Self {
-        let provenance = Cache::builder()
-            .max_capacity(limits.max_tracked_actors)
-            .time_to_idle(Duration::from_secs(limits.actor_ttl_secs))
-            .build();
         Self {
-            provenance,
-            max_ids_per_session: limits.max_state_graph_ids_per_session,
+            actors: ActorMap::new(limits),
+            max_ids: limits.max_state_graph_ids_per_session,
         }
-    }
-
-    fn session_key(ctx: &RequestContext) -> String {
-        ctx.actor_id
-            .session_token
-            .clone()
-            .unwrap_or_else(|| ctx.actor_id.canonical_key())
     }
 }
 
@@ -43,24 +57,83 @@ impl DetectionEngine for StateGraphEngine {
         "state_graph"
     }
 
-    async fn inspect_request(&self, _ctx: &RequestContext) -> SignalVector {
-        // TODO (Phase 2): Parse numeric/UUID/ID segments from path or mutation
-        // payload, hash to u64, and emit `f_bola = 1.0` if absent from provenance set.
-        SignalVector::default()
+    async fn inspect_request(&self, ctx: &RequestContext) -> SignalVector {
+        let mut signals = SignalVector::default();
+        let mut ids = ids_in_url(&ctx.path, ctx.query.as_deref());
+        if !ctx.body.is_empty() {
+            ids.extend(ids_in_body(ctx));
+        }
+        if ids.is_empty() {
+            return signals;
+        }
+        let violation = self.actors.with(&ctx.actor_id, |state| {
+            if state.known.is_empty() {
+                return false;
+            }
+            let mut unseen = false;
+            for id in ids {
+                unseen |= state.learn(id, self.max_ids);
+            }
+            unseen && !state.overflowed
+        });
+        if violation {
+            signals.f_bola = 1.0;
+        }
+        signals
     }
 
-    async fn observe_response(&self, ctx: &RequestContext, resp: &ResponseSummary) {
-        if resp.harvested_id_hashes.is_empty() {
+    fn observe_body(&self, ctx: &RequestContext, facts: &BodyFacts) {
+        if facts.id_hashes.is_empty() {
             return;
         }
-        let key = Self::session_key(ctx);
-        let mut set = self.provenance.get(&key).unwrap_or_default();
-        for id_hash in &resp.harvested_id_hashes {
-            if set.len() >= self.max_ids_per_session {
-                break;
+        self.actors.with(&ctx.actor_id, |state| {
+            for id in &facts.id_hashes {
+                state.learn(*id, self.max_ids);
             }
-            set.insert(*id_hash);
-        }
-        self.provenance.insert(key, set);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::hash64;
+    use crate::test_util::request;
+
+    fn emit(engine: &StateGraphEngine, ids: impl Iterator<Item = u32>) {
+        let facts = BodyFacts {
+            id_hashes: ids.map(|i| hash64(&i.to_string())).collect(),
+            ..Default::default()
+        };
+        engine.observe_body(&request("GET", "/"), &facts);
+    }
+
+    #[tokio::test]
+    async fn flags_only_ids_never_emitted() {
+        let engine = StateGraphEngine::new(&LimitsConfig::default());
+        let bola = |ctx| {
+            let engine = &engine;
+            async move { engine.inspect_request(&ctx).await.f_bola }
+        };
+        assert_eq!(bola(request("GET", "/orders/9")).await, 0.0);
+        emit(&engine, 1..3);
+        assert_eq!(bola(request("GET", "/orders/1")).await, 0.0);
+        assert_eq!(bola(request("DELETE", "/orders/3")).await, 1.0);
+        assert_eq!(bola(request("DELETE", "/orders/3")).await, 0.0);
+
+        let mut transfer = request("POST", "/transfer");
+        transfer
+            .headers
+            .push(("content-type".into(), "application/json".into()));
+        transfer.body = r#"{"account_id": 77}"#.into();
+        assert_eq!(bola(transfer).await, 1.0);
+    }
+
+    #[tokio::test]
+    async fn overflow_disables_the_signal() {
+        let engine = StateGraphEngine::new(&LimitsConfig::default());
+        emit(&engine, 0..5000);
+        let ctx = request("GET", "/orders/4999");
+        assert_eq!(engine.inspect_request(&ctx).await.f_bola, 0.0);
     }
 }

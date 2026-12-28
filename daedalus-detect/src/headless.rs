@@ -1,36 +1,68 @@
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use daedalus_core::config::LimitsConfig;
 use daedalus_core::traits::DetectionEngine;
-use daedalus_core::types::{ActorId, RequestContext, SignalVector};
-use moka::sync::Cache;
+use daedalus_core::types::{BodyFacts, RequestContext, SignalVector};
+
+use crate::actor_map::ActorMap;
+use crate::extract::hash64;
+
+const MAX_LINKS: usize = 128;
+/// Client properties do not change between requests, so they are scored only this often;
+/// otherwise a mere TLS-inspecting office proxy would reach the labyrinth.
+const PROPERTY_INTERVAL: Duration = Duration::from_secs(600);
 
 /// 3E: Headless Browser, CSS Beacon & DOM Tripwire Monitor.
 ///
-/// Tracks whether actors fetch injected CSS beacon assets (`/_b/{token}.css`),
-/// catches hits to invisible honey-links (`/_s/`) or disallowed `/robots.txt`
-/// paths (`/api/internal-debug/`), and checks JA4/UA/TTL consistency.
+/// Raises `f_headless` when an actor follows links of an instrumented page without ever
+/// fetching its CSS beacon, `f_dom_trap` on honey-link or disallowed trap paths, and
+/// `f_ja4_mismatch` when the transport contradicts the declared `User-Agent`.
 pub struct HeadlessEngine {
-    beacon_seen: Cache<ActorId, bool>,
+    actors: ActorMap<State>,
+}
+
+#[derive(Default)]
+struct State {
+    beacon_seen: bool,
+    links: HashSet<u64>,
+    properties_scored: Option<Instant>,
 }
 
 impl HeadlessEngine {
     pub fn new(limits: &LimitsConfig) -> Self {
-        let beacon_seen = Cache::builder()
-            .max_capacity(limits.max_tracked_actors)
-            .time_to_idle(Duration::from_secs(limits.actor_ttl_secs))
-            .build();
-        Self { beacon_seen }
+        Self {
+            actors: ActorMap::new(limits),
+        }
     }
 
     pub fn is_honey_trap_path(path: &str) -> bool {
-        path.starts_with("/_s/") || path.starts_with("/api/internal-debug/")
+        path.starts_with("/_s/")
+            || path == "/api/internal-debug"
+            || path.starts_with("/api/internal-debug/")
+    }
+}
+
+/// Whether TCP or TLS metadata contradicts the browser named in `User-Agent`.
+fn is_transport_mismatch(ctx: &RequestContext) -> bool {
+    let Some(ua) = ctx.user_agent.as_deref() else {
+        return false;
+    };
+    // Windows starts at TTL 128; 64 or less means a Unix-like network stack.
+    let ttl = ctx.tcp_meta.map_or(0, |meta| meta.ip_ttl);
+    if ua.contains("Windows NT") && (1..=64).contains(&ttl) {
+        return true;
     }
 
-    pub fn is_beacon_path(path: &str) -> bool {
-        path.starts_with("/_b/") && path.ends_with(".css")
+    // JA4 starts with e.g. `t13d1516h2`. WebSocket handshakes legitimately offer only h1.
+    let ja4 = &ctx.actor_id.ja4_hash;
+    if !ja4.starts_with('t') || !ua.contains("Chrome/") || ctx.header("upgrade").is_some() {
+        return false;
     }
+    let is_browser_tls = ja4.starts_with("t13") && ja4.get(8..10) == Some("h2");
+    // Every current Chromium sends Fetch Metadata to HTTPS origins.
+    !is_browser_tls || ctx.header("sec-fetch-mode").is_none()
 }
 
 #[async_trait]
@@ -41,19 +73,97 @@ impl DetectionEngine for HeadlessEngine {
 
     async fn inspect_request(&self, ctx: &RequestContext) -> SignalVector {
         let mut signals = SignalVector::default();
-
-        if Self::is_beacon_path(&ctx.path) {
-            self.beacon_seen.insert(ctx.actor_id.clone(), true);
-            return signals;
-        }
-
         if Self::is_honey_trap_path(&ctx.path) {
             signals.f_dom_trap = 1.0;
         }
+        let mismatch = is_transport_mismatch(ctx);
+        let declared = ctx
+            .user_agent
+            .as_deref()
+            .is_some_and(|ua| ua.contains("HeadlessChrome"));
 
-        // TODO (Phase 2):
-        // - Raise `f_headless` when child links are crawled without fetching `/_b/*.css`.
-        // - Raise `f_ja4_mismatch` when TCP TTL / JA4 contradicts declared `User-Agent`.
+        self.actors.with(&ctx.actor_id, |state| {
+            if ctx.beacon_verified {
+                state.beacon_seen = true;
+                state.links = HashSet::new();
+            } else if !state.links.is_empty() && state.links.remove(&hash64(&ctx.path)) {
+                signals.f_headless = 1.0;
+            }
+            let due = state.properties_scored.is_none_or(|at| {
+                ctx.received_at.saturating_duration_since(at) >= PROPERTY_INTERVAL
+            });
+            if (mismatch || declared) && due {
+                state.properties_scored = Some(ctx.received_at);
+                signals.f_ja4_mismatch = f64::from(u8::from(mismatch));
+                if declared {
+                    signals.f_headless = 1.0;
+                }
+            }
+        });
         signals
+    }
+
+    fn observe_body(&self, ctx: &RequestContext, facts: &BodyFacts) {
+        if facts.link_hashes.is_empty() {
+            return;
+        }
+        // Reloading the same page (e.g. an uptime monitor) is not following a link.
+        let own = hash64(&ctx.path);
+        self.actors.with(&ctx.actor_id, |state| {
+            if state.beacon_seen {
+                return;
+            }
+            for link in facts.link_hashes.iter().filter(|l| **l != own) {
+                if state.links.len() >= MAX_LINKS {
+                    break;
+                }
+                state.links.insert(*link);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::request;
+
+    fn page_with_links(engine: &HeadlessEngine) {
+        let facts = BodyFacts {
+            link_hashes: ["/", "/a", "/b"].map(hash64).to_vec(),
+            ..Default::default()
+        };
+        engine.observe_body(&request("GET", "/"), &facts);
+    }
+
+    #[tokio::test]
+    async fn following_links_without_beacon_is_headless() {
+        let engine = HeadlessEngine::new(&LimitsConfig::default());
+        page_with_links(&engine);
+        let reload = engine.inspect_request(&request("GET", "/")).await;
+        assert_eq!(reload.f_headless, 0.0);
+        let child = engine.inspect_request(&request("GET", "/a")).await;
+        assert_eq!(child.f_headless, 1.0);
+
+        let mut beacon = request("GET", "/_b/x.css");
+        beacon.beacon_verified = true;
+        engine.inspect_request(&beacon).await;
+        page_with_links(&engine);
+        let child = engine.inspect_request(&request("GET", "/b")).await;
+        assert_eq!(child.f_headless, 0.0);
+    }
+
+    #[test]
+    fn transport_must_match_claimed_browser() {
+        let mut ctx = request("GET", "/");
+        ctx.user_agent = Some("Mozilla/5.0 (X11; Linux) Chrome/130.0 Safari/537.36".into());
+        assert!(!is_transport_mismatch(&ctx), "cleartext has no JA4");
+        ctx.actor_id.ja4_hash = "t13d1516h2_8daaf6152771_e5627efa2ab1".into();
+        assert!(is_transport_mismatch(&ctx), "no fetch metadata");
+        ctx.headers
+            .push(("sec-fetch-mode".into(), "navigate".into()));
+        assert!(!is_transport_mismatch(&ctx));
+        ctx.actor_id.ja4_hash = "t13d1811h1_aaaaaaaaaaaa_bbbbbbbbbbbb".into();
+        assert!(is_transport_mismatch(&ctx));
     }
 }

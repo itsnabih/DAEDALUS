@@ -50,6 +50,9 @@ pub struct ThreatScoreState {
     pub score: f64,
     pub last_updated: Instant,
     pub mode: DefenseMode,
+    /// Labyrinth assigned on entry and kept until the actor leaves, so that repeated
+    /// requests see one consistent environment.
+    pub profile: Option<LabyrinthProfile>,
 }
 
 impl ThreatScoreState {
@@ -58,6 +61,7 @@ impl ThreatScoreState {
             score: 0.0,
             last_updated: now,
             mode: DefenseMode::TransparentPass,
+            profile: None,
         }
     }
 }
@@ -94,6 +98,7 @@ impl ScoringEngine {
             state.score = 0.0;
             state.last_updated = now;
             state.mode = DefenseMode::TransparentPass;
+            state.profile = None;
             return state.mode;
         }
 
@@ -111,6 +116,14 @@ impl ScoringEngine {
         state.score = next;
         state.last_updated = now;
         state.mode = self.classify_mode(next);
+        state.profile = match state.mode {
+            DefenseMode::CognitiveLabyrinth => Some(
+                state
+                    .profile
+                    .unwrap_or_else(|| self.select_profile(signals)),
+            ),
+            _ => None,
+        };
         state.mode
     }
 
@@ -155,15 +168,13 @@ impl ScoringEngine {
         }
     }
 
-    /// Translate score, mode, and signals into a concrete `DefenseAction`.
+    /// Translate an actor's updated state into a concrete `DefenseAction`.
     pub fn select_action(
         &self,
-        score: f64,
-        mode: DefenseMode,
-        signals: &SignalVector,
+        state: &ThreatScoreState,
         default_trickle_ms: u64,
     ) -> DefenseAction {
-        match mode {
+        match state.mode {
             DefenseMode::TransparentPass | DefenseMode::ShadowObservation => {
                 DefenseAction::ForwardToUpstream {
                     inject_tripwires: true,
@@ -171,10 +182,12 @@ impl ScoringEngine {
                 }
             }
             DefenseMode::SoftFriction => DefenseAction::ServeWasmPow {
-                difficulty_bits: self.pow_difficulty_bits(score),
+                difficulty_bits: self.pow_difficulty_bits(state.score),
             },
             DefenseMode::CognitiveLabyrinth => DefenseAction::RouteToLabyrinth {
-                profile: self.select_profile(signals),
+                profile: state
+                    .profile
+                    .unwrap_or(LabyrinthProfile::PoisonedJsExtractor),
                 trickle_ms: default_trickle_ms,
             },
         }
@@ -195,6 +208,7 @@ mod tests {
             score: 0.80,
             last_updated: t0,
             mode: DefenseMode::CognitiveLabyrinth,
+            profile: None,
         };
         // half-life = ln(2) / 0.0015 ≈ 462.1 seconds
         let t1 = t0 + Duration::from_secs_f64(462.1);
@@ -215,6 +229,11 @@ mod tests {
         let mode = engine.update(&mut state, &signals, now, false);
         assert_eq!(mode, DefenseMode::CognitiveLabyrinth);
         assert!(state.score >= 0.85);
+        assert_eq!(state.profile, Some(LabyrinthProfile::InfiniteHtmlCrawler));
+
+        // Later requests without signals stay in the same labyrinth.
+        engine.update(&mut state, &SignalVector::default(), now, false);
+        assert_eq!(state.profile, Some(LabyrinthProfile::InfiniteHtmlCrawler));
     }
 
     #[test]
@@ -225,6 +244,7 @@ mod tests {
             score: 0.99,
             last_updated: now,
             mode: DefenseMode::CognitiveLabyrinth,
+            profile: None,
         };
         let signals = SignalVector {
             f_dom_trap: 1.0,

@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use crate::error::Result;
 use crate::events::{CanaryHitEvent, TtpEvent};
 use crate::types::{
-    BotVerificationStatus, LabyrinthProfile, LabyrinthResponse, RequestContext, ResponseSummary,
-    SignalVector, TcpMeta,
+    BodyFacts, BotVerificationStatus, LabyrinthProfile, LabyrinthResponse, RequestContext,
+    ResponseSummary, SignalVector, TcpMeta,
 };
 
 /// Plane 3 extension point implemented by each detection engine
@@ -17,7 +17,11 @@ pub trait DetectionEngine: Send + Sync {
 
     async fn inspect_request(&self, ctx: &RequestContext) -> SignalVector;
 
-    async fn observe_response(&self, _ctx: &RequestContext, _resp: &ResponseSummary) {}
+    /// Called once per upstream response, before its head reaches the client.
+    fn observe_response(&self, _ctx: &RequestContext, _resp: &ResponseSummary) {}
+
+    /// Called for each body chunk, before that chunk reaches the client.
+    fn observe_body(&self, _ctx: &RequestContext, _facts: &BodyFacts) {}
 }
 
 /// Plane 4 extension point implemented by each labyrinth/deception generator.

@@ -9,6 +9,7 @@ description = "Shared types, traits, config, scoring engine, crypto, and telemet
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true
 hmac.workspace = true
