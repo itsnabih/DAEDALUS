@@ -71,12 +71,17 @@ impl Proxy {
             .replace("0.0.0.0:8443", &format!("0.0.0.0:{port}"))
             .replace("127.0.0.1:8080", &upstream.to_string())
             .replace("0.0.0.0:9090", "127.0.0.1:0")
+            .replace(
+                "# listen_addr = \"127.0.0.1:9200\"",
+                "listen_addr = \"127.0.0.1:0\"",
+            )
             .replace("/var/log/daedalus", dir.to_str().unwrap());
         std::fs::write(dir.join("config.toml"), config).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_daedalus"))
             .current_dir(&dir)
             .env("DAEDALUS_CONFIG", dir.join("config.toml"))
             .env("DAEDALUS_HMAC_SECRET", "5a".repeat(32))
+            .env("DAEDALUS_ADMIN_TOKEN", "a5".repeat(32))
             .env("RUST_LOG", "warn")
             .spawn()
             .unwrap();

@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use daedalus_core::config::Enforcement;
 use daedalus_core::error::{DaedalusError, Result};
-use daedalus_core::events::{CanaryHitEvent, HoneyTokenEvent, TtpEvent};
+use daedalus_core::events::{AdminEvent, CanaryHitEvent, HoneyTokenEvent, TtpEvent};
 use daedalus_core::traits::TelemetrySink;
 use daedalus_core::types::{DefenseAction, DefenseMode, SignalVector};
 use daedalus_telemetry::TokenRegistry;
@@ -24,6 +24,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
+use crate::admin::Observer;
 use crate::AppState;
 
 const PATH: &str = "/metrics";
@@ -98,6 +99,26 @@ impl Metrics {
         self.upstream_seconds.observe(elapsed);
     }
 
+    /// The totals shown by the operator console.
+    pub fn overview(&self) -> serde_json::Value {
+        let requests: u64 = self.requests.iter().flatten().map(Counter::get).sum();
+        let signals = SignalVector::NAMES.iter().zip(&self.signals);
+        let signals: serde_json::Map<_, _> = signals
+            .map(|(name, counter)| (name.to_string(), counter.get().into()))
+            .collect();
+        let errors = [
+            &self.upstream_failed,
+            &self.upstream_timeout,
+            &self.upstream_status[4],
+        ];
+        serde_json::json!({
+            "requests": requests,
+            "signals": signals,
+            "upstream_errors": errors.map(Counter::get).iter().sum::<u64>(),
+            "tokens_used": self.tokens_used.get(),
+        })
+    }
+
     fn count(&self, event: &TtpEvent) {
         let action = match event.action {
             DefenseAction::ForwardToUpstream { .. } => 0,
@@ -119,6 +140,7 @@ pub struct MeteredSink {
     pub metrics: Arc<Metrics>,
     pub registry: Option<TokenRegistry>,
     pub normal_sample_rate: u32,
+    pub observer: Option<Observer>,
 }
 
 /// Whether to log this event, thinning out inconspicuous ones. Whole actors are kept or left
@@ -139,6 +161,9 @@ fn sample(event: &mut TtpEvent, rate: u32) -> bool {
 impl TelemetrySink for MeteredSink {
     fn emit_ttp(&self, mut event: TtpEvent) {
         self.metrics.count(&event);
+        if let Some(observer) = &self.observer {
+            observer.request(&event);
+        }
         if sample(&mut event, self.normal_sample_rate) {
             self.inner.emit_ttp(event);
         }
@@ -146,6 +171,9 @@ impl TelemetrySink for MeteredSink {
 
     fn emit_canary_hit(&self, event: CanaryHitEvent) {
         self.metrics.tokens_used.inc();
+        if let Some(observer) = &self.observer {
+            observer.token_used(&event);
+        }
         self.inner.emit_canary_hit(event);
     }
 
@@ -155,6 +183,10 @@ impl TelemetrySink for MeteredSink {
             registry.record(event.clone());
         }
         self.inner.emit_honey_token(event);
+    }
+
+    fn emit_admin(&self, event: AdminEvent) {
+        self.inner.emit_admin(event);
     }
 
     fn dropped(&self) -> u64 {
@@ -207,14 +239,14 @@ pub fn render(state: &AppState) -> String {
     let metrics = &state.metrics;
     let mut page = Page::default();
     let name = "daedalus_enforcement";
-    page.family(name, "gauge", "1 for the configured enforcement level.");
+    page.family(name, "gauge", "1 for the enforcement level in force.");
     for level in [
         Enforcement::Monitor,
         Enforcement::Challenge,
         Enforcement::Full,
     ] {
         let labels = format!("{{level=\"{}\"}}", level.name());
-        let active = level == state.config.server.enforcement;
+        let active = level == state.controls.level();
         page.sample(name, &labels, u8::from(active));
     }
 

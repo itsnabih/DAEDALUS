@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use daedalus_core::config::TelemetryConfig;
-use daedalus_core::events::{CanaryHitEvent, HoneyTokenEvent, TtpEvent};
+use daedalus_core::events::{AdminEvent, CanaryHitEvent, HoneyTokenEvent, TtpEvent};
 use daedalus_core::traits::TelemetrySink;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -174,6 +174,10 @@ impl TelemetrySink for AsyncJsonlLogger {
 
     fn emit_honey_token(&self, event: HoneyTokenEvent) {
         self.send(Event::HoneyToken(event));
+    }
+
+    fn emit_admin(&self, event: AdminEvent) {
+        self.send(Event::Admin(event));
     }
 
     fn dropped(&self) -> u64 {

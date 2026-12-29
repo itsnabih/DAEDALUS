@@ -86,6 +86,8 @@ cargo test --release -p daedalus-proxy --test stress -- --ignored --nocapture
 
 Untuk pemasangan pertama, pakai `enforcement = "monitor"`: semua dinilai dan dicatat, tetapi tidak ada request yang ditindak. Baca hasilnya dengan `daedalus report`, lalu naikkan ke `challenge` dan `full` ([detail](docs/PROJECT_DETAIL.md#83-tingkat-penindakan)). Metrik Prometheus tersedia lewat `[metrics] listen_addr` ([daftar](docs/PROJECT_DETAIL.md#105-metrik)).
 
+UI web untuk memantau dan menindak aktor tersedia lewat `[admin] listen_addr`: nonaktif secara bawaan, hanya di loopback, dan hanya untuk satu sesi dalam satu waktu ([detail](docs/PROJECT_DETAIL.md#86-konsol-admin)).
+
 Load balancer TCP di depan DAEDALUS harus mengirim PROXY protocol dan alamatnya didaftarkan di `trusted_proxies` ([detail](docs/PROJECT_DETAIL.md#77-proxy-protocol)). CDN dan load balancer yang hanya mengirim alamat klien lewat header HTTP belum didukung: semua pengunjung akan terlihat sebagai satu alamat.
 
 ### Rebuild Modul PoW WebAssembly

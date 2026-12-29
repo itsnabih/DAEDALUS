@@ -1,13 +1,14 @@
 //! Conversion of events into Elastic Common Schema (ECS) documents.
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use daedalus_core::events::{CanaryHitEvent, EventSeverity, HoneyTokenEvent, TtpEvent};
+use daedalus_core::events::{AdminEvent, CanaryHitEvent, EventSeverity, HoneyTokenEvent, TtpEvent};
 use serde_json::{json, Value};
 
 pub enum Event {
     Ttp(Box<TtpEvent>),
     Canary(CanaryHitEvent),
     HoneyToken(HoneyTokenEvent),
+    Admin(AdminEvent),
 }
 
 /// One serialized event with the metadata OpenTelemetry needs.
@@ -48,6 +49,7 @@ impl From<Event> for Record {
                         "score": e.score,
                         "signals": e.signals,
                         "action": e.action,
+                        "rule": e.rule,
                         "sample_rate": e.sample_rate,
                         "profile": e.profile,
                     },
@@ -67,6 +69,17 @@ impl From<Event> for Record {
                 });
                 let severity = EventSeverity::Critical;
                 (e.timestamp, severity, "honey-token-used", "alert", fields)
+            }
+            Event::Admin(e) => {
+                let fields = json!({
+                    "source": {"ip": e.source_ip},
+                    "daedalus": {
+                        "actor": e.actor_key,
+                        "admin": {"action": e.action, "detail": e.detail},
+                    },
+                });
+                let severity = EventSeverity::Medium;
+                (e.timestamp, severity, "admin-console", "event", fields)
             }
             Event::HoneyToken(e) => {
                 let fields = json!({"daedalus": {

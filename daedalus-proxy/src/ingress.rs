@@ -10,7 +10,8 @@ use daedalus_core::config::Enforcement;
 use daedalus_core::error::{DaedalusError, Result};
 use daedalus_core::events::{EventSeverity, TtpEvent};
 use daedalus_core::types::{
-    DefenseAction, DefenseMode, LabyrinthResponse, RequestContext, ResponseSummary, TcpMeta,
+    DefenseAction, DefenseMode, LabyrinthProfile, LabyrinthResponse, ManualRule, RequestContext,
+    ResponseSummary, TcpMeta,
 };
 use daedalus_labyrinth::wasm_pow::CLEARANCE_PATH;
 use futures_util::StreamExt;
@@ -374,7 +375,7 @@ async fn handle_request(
         return Ok(upstream.forward(req, &conn, false).await);
     }
 
-    let enforcement = state.config.server.enforcement;
+    let enforcement = state.controls.level();
     let now_unix = Utc::now().timestamp().unsigned_abs();
     if enforcement != Enforcement::Monitor
         && ctx.path == CLEARANCE_PATH
@@ -384,13 +385,29 @@ async fn handle_request(
     }
 
     let decision = state.detection.evaluate_request(&ctx).await;
-    let profile = match decision.action {
+    let is_crawler = ctx.bot_status.is_verified_official();
+    let rule = state.controls.rule(&ctx.actor_id).filter(|_| !is_crawler);
+    let (enforcement, proposal) = match (rule, decision.action) {
+        (None, proposal) => (enforcement, proposal),
+        (Some(ManualRule::Allow), proposal) => (Enforcement::Monitor, proposal),
+        (Some(ManualRule::Trap), proposal @ DefenseAction::RouteToLabyrinth { .. }) => {
+            (Enforcement::Full, proposal)
+        }
+        (Some(ManualRule::Trap), _) => {
+            let proposal = DefenseAction::RouteToLabyrinth {
+                profile: LabyrinthProfile::InfiniteHtmlCrawler,
+                trickle_ms: state.config.labyrinth.default_trickle_delay_ms,
+            };
+            (Enforcement::Full, proposal)
+        }
+    };
+    let profile = match proposal {
         DefenseAction::RouteToLabyrinth { profile, .. } => {
             Some(state.labyrinth.resolve_profile(profile, &ctx))
         }
         _ => None,
     };
-    let action = match (enforcement, decision.action) {
+    let action = match (enforcement, proposal) {
         (_, action @ DefenseAction::ForwardToUpstream { .. }) => action,
         (Enforcement::Monitor, _) => FORWARD,
         (Enforcement::Full, action @ DefenseAction::RouteToLabyrinth { .. }) => action,
@@ -486,6 +503,7 @@ async fn handle_request(
         score: decision.score,
         signals: decision.signals,
         action,
+        rule,
         status: response.status().as_u16(),
         sample_rate: 1,
         profile,

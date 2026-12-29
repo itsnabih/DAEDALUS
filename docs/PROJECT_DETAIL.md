@@ -374,6 +374,39 @@ Simulasi memakai sinyal yang tercatat, jadi tidak menangkap perubahan di mesin d
 
 Siapa pun bisa mengakses path yang dikecualikan, jadi pilih sesempit mungkin dan pastikan backend memverifikasi pengirimnya. Jumlahnya terlihat di `daedalus_exempt_requests_total`.
 
+### 8.6 Konsol admin
+
+UI web bawaan untuk memantau dan bertindak, nonaktif secara bawaan. Cara mengaktifkan:
+
+1. Isi `[admin] listen_addr = "127.0.0.1:9200"`.
+2. Isi `DAEDALUS_ADMIN_TOKEN` di `.env` dengan hasil `openssl rand -hex 32`. Jangan pakai nilai yang sama dengan rahasia HMAC.
+3. Dari laptop: `ssh -L 9200:127.0.0.1:9200 server`, lalu buka `http://127.0.0.1:9200`.
+
+Isinya: laju request, jumlah aktor, error backend, daftar aktor mencurigakan dengan skor dan bukti, sinyal, dan token umpan yang dipakai.
+
+| Tindakan | Akibat |
+| --- | --- |
+| Bebaskan (1 jam, 24 jam, 7 hari) | Request aktor diteruskan. Penilaian dan log tetap berjalan. |
+| Kirim ke labirin (sda.) | Berlaku di semua tingkat, termasuk `monitor`. Crawler terverifikasi tidak pernah dijebak. |
+| Reset skor | Skor kembali ke nol. Perilaku yang sama akan menaikkannya lagi. |
+| Ubah penindakan | Langsung berlaku. Batas SYN di kernel tetap mengikuti konfigurasi saat start. |
+
+Semua tindakan hilang saat restart. Aturan berlaku untuk satu kunci aktor (jaringan, sidik jari, dan sesi), jadi penyerang yang mengganti sidik jari atau jaringan dinilai sebagai aktor baru. `[exemptions]` dan header bypass lebih diutamakan.
+
+**Pembatasan akses**
+
+- Listener terpisah dari port publik dan hanya di loopback. Alamat lain ditolak saat start kecuali `allow_non_loopback = true`, yang hanya untuk container dengan port dipublikasikan ke `127.0.0.1`.
+- Satu sesi dalam satu waktu. Login kedua ditolak walaupun tokennya benar. Kursi bebas saat keluar, 3 menit setelah tab ditutup, setelah 15 menit tanpa aktivitas, atau paling lama 8 jam.
+- Token yang salah dijawab setelah 1 detik. Tidak ada penguncian akun, supaya penyerang tidak bisa mengunci operator.
+- `Host` dan `Origin` harus loopback (menangkal DNS rebinding), dan sesi dikirim lewat header, bukan cookie (menangkal CSRF).
+- Sebelum login hanya ada formulir "Masuk" tanpa nama produk. Kode konsol hanya tersedia di path acak milik sesi.
+- Path, user agent, dan data lain dari penyerang ditampilkan sebagai teks, dengan Content Security Policy ketat sebagai lapis kedua.
+- Login, penolakan, dan setiap tindakan dicatat sebagai event `admin-console`.
+
+**Beban:** konsol berjalan di thread sendiri. Jalur request hanya membaca dua nilai atomik dan, untuk request mencurigakan, menaruh ringkasan di antrean 1.024 yang membuang isi bila penuh. Yang disimpan paling banyak 300 aktor dengan 12 bukti; saat penuh, aktor yang paling tidak mencurigakan dibuang.
+
+Konsol memakai HTTP biasa, jadi akses dari luar host harus lewat SSH atau VPN yang berakhir di host itu.
+
 ## 9. Plane 4: labirin dan kontramedis
 
 ### 9.1 Determinisme
@@ -491,8 +524,9 @@ Satu dokumen JSON per baris, mengikuti Elastic Common Schema 8.11:
 | `http-request` | Setiap request yang dinilai | 9 Info, 10 Low, 13 Medium, 17 High, sesuai mode |
 | `honey-token-issued` | Token pertama kali diberikan ke aktor | 10 Low |
 | `honey-token-used` | Token muncul di canary catcher | 21 Critical |
+| `admin-console` | Login dan tindakan di [konsol admin](#86-konsol-admin); rinciannya di `daedalus.admin` | 13 Medium |
 
-`mode` adalah penilaian, sedangkan `action` adalah yang benar-benar dilakukan. Keduanya berbeda bila [tingkat penindakan](#83-tingkat-penindakan) di bawah `full`, atau bila pengunjung sudah menyelesaikan proof-of-work.
+`mode` adalah penilaian, sedangkan `action` adalah yang benar-benar dilakukan. Keduanya berbeda bila [tingkat penindakan](#83-tingkat-penindakan) di bawah `full`, atau bila pengunjung sudah menyelesaikan proof-of-work. `rule` berisi `allow` atau `trap` bila operator yang memutuskan lewat konsol.
 
 Dengan `normal_sample_rate = N`, request wajar hanya dicatat untuk satu dari N aktor dan diberi `sample_rate: N`; request yang memicu sinyal atau berasal dari aktor dengan skor di atas `TransparentPass` selalu dicatat. Pemilihannya per aktor, sehingga kunjungan yang tercatat tetap utuh.
 
@@ -571,6 +605,7 @@ Nama yang tersimpan di browser: cookie `_cv` (`HttpOnly`, `SameSite=Lax`, `Secur
 | --- | --- |
 | `DAEDALUS_CONFIG` | Path TOML. Bawaan `config/daedalus.example.toml`. |
 | `DAEDALUS_HMAC_SECRET` | Rahasia. Namanya bisa diganti lewat `secret_key_env`. |
+| `DAEDALUS_ADMIN_TOKEN` | Token masuk konsol admin, minimal 32 karakter. Wajib bila konsol aktif. |
 | `RUST_LOG` | Filter log. Bawaan `info`. |
 
 Berkas `.env` di direktori kerja dimuat otomatis; variabel yang sudah ada di lingkungan lebih diutamakan. Contoh lengkap: [`config/daedalus.example.toml`](../config/daedalus.example.toml).
@@ -617,6 +652,10 @@ Kunci yang tidak dikenal dan nilai yang tidak masuk akal ditolak saat start, sup
 | `ips`, `paths` | `[]` | Diteruskan tanpa penilaian. |
 | **`[metrics]`** (opsional) | | |
 | `listen_addr` | kosong | Alamat internal untuk `/metrics`; kosong berarti nonaktif. |
+| **`[admin]`** (opsional) | | |
+| `listen_addr` | kosong | Alamat loopback [konsol admin](#86-konsol-admin); kosong berarti nonaktif. |
+| `allow_non_loopback` | `false` | Izinkan alamat lain, hanya untuk container. |
+| `token_env` | `DAEDALUS_ADMIN_TOKEN` | Nama variabel token. |
 | **`[canary]`** (opsional) | | |
 | `public_url` | kosong | URL publik canary HTTP. |
 | `dns_listen_addr`, `dns_zone`, `dns_answer` | kosong | Canary DNS. |
@@ -662,6 +701,8 @@ docker run --network host --user 0 --read-only --cap-drop ALL \
 
 `--user 0` diperlukan karena Docker tidak memberikan kapabilitas tambahan kepada user nonroot. Karena itu systemd lebih disarankan untuk mode ini.
 
+Untuk memakai konsol admin di container, isi `listen_addr = "0.0.0.0:9200"` dan `allow_non_loopback = true`, lalu publikasikan `127.0.0.1:9200:9200`. Tanpa awalan `127.0.0.1:`, Docker membukanya ke semua jaringan. Container lain di jaringan yang sama juga bisa mencapai halaman masuknya.
+
 ### 14.4 Membangun ulang artefak
 
 ```bash
@@ -685,6 +726,7 @@ Uji XDP wajib dijalankan setelah mengubah program BPF: kompilasi yang berhasil t
 - [ ] Webhook dan pemantau pihak ketiga terdaftar di `[exemptions]`.
 - [ ] Rahasia acak, tidak dipakai di lingkungan lain.
 - [ ] `metrics.listen_addr` hanya bisa dicapai dari jaringan internal.
+- [ ] Konsol admin, bila aktif, hanya dibuka lewat SSH atau VPN; tokennya berbeda dari rahasia HMAC.
 - [ ] Klien terhubung langsung ke DAEDALUS, atau lewat load balancer TCP dengan PROXY protocol yang terdaftar di `trusted_proxies`.
 - [ ] Backend hanya bisa dicapai lewat DAEDALUS.
 - [ ] TLS diaktifkan; tanpa itu JA4 tidak tersedia.
@@ -730,7 +772,7 @@ Diukur 29 Desember 2026 di satu laptop (8 CPU logis, 16 GB) dengan WSL2, kernel 
 
 | Uji | Target | Hasil |
 | --- | --- | --- |
-| Unit dan end-to-end | Semua lolos | 97 di Windows, 98 di Linux |
+| Unit dan end-to-end | Semua lolos | 103 di Windows; Linux dijalankan di CI |
 | Laju pengunjung (240 detik) | ≥ 10.000 req/detik | 10.476 req/detik |
 | Request pengunjung gagal atau salah tuduh | 0 | 0 |
 | Latensi halaman saat beban, p50 / p99 | – | 0,9 ms / 3,7 ms |
@@ -747,7 +789,9 @@ Tiga baris terakhir diukur pada Phase 4. Setelah mode pantau, metrik, dan regist
 
 Yang juga dijalankan sungguhan: image container dengan semua pembatasannya (mode biasa dan mode eBPF), unit systemd dengan eBPF sebagai user nonroot, dan `egress.nft`. Container diuji dengan Podman, bukan Docker.
 
-**Belum diuji:** `docker-compose.yml` secara utuh, XDP pada kartu jaringan fisik, kernel selain 6.18, ARM64, delegasi DNS canary di internet, dan kolektor OpenTelemetry sungguhan.
+`docker-compose.yml` dan XDP juga diuji di CI, dengan Docker dan kernel milik runner GitHub.
+
+**Belum diuji:** XDP pada kartu jaringan fisik, ARM64, delegasi DNS canary di internet, dan kolektor OpenTelemetry sungguhan.
 
 ## 17. Batas sumber daya
 
@@ -759,6 +803,7 @@ Yang juga dijalankan sungguhan: image container dengan semua pembatasannya (mode
 | `robots.txt` backend | 512 KiB |
 | Honey-token yang diingat | 50.000 |
 | Hasil verifikasi crawler | 50.000 |
+| Konsol admin | 1 sesi, 8 koneksi, 300 aktor, 1.000 aturan manual, antrean 1.024 |
 | Antrean telemetri | 8.192 event; OTLP 64 kelompok |
 
 Pemakaian memori mengikuti jumlah aktor aktif, bukan jumlah request. Sebagian besar state berukuran kecil, tetapi himpunan ID `state_graph` dapat mencapai 2.048 entri per aktor; turunkan `max_tracked_actors` pada host dengan memori kecil.
@@ -813,6 +858,9 @@ Aturan yang dijaga di kode ini:
 | `XDP program not attached` | Kapabilitas kurang atau nama antarmuka salah. Proxy tetap berjalan tanpa Plane 1. |
 | `[ebpf] needs Linux and a build with --features ebpf` | Binary dibangun tanpa fitur `ebpf`. |
 | `unable to open telemetry JSONL file` | Direktori log tidak dapat ditulis. Event dialihkan ke log proses. |
+| Berhenti saat start: `configuring the admin console` | Token konsol kosong, terlalu pendek, atau sama dengan rahasia HMAC, atau alamatnya bukan loopback. |
+| Konsol menolak dengan "Sesi lain masih aktif" | Keluar dari sesi itu, atau tunggu 3 menit setelah tab ditutup. Restart juga mengosongkannya. |
+| Konsol hanya menjawab `{}` | Dibuka dengan nama host selain `127.0.0.1` atau `localhost`. |
 | `honey-tokens will be forgotten on restart` | Berkas `registry_path` atau direktorinya tidak dapat ditulis. |
 | Tidak ada request yang ditindak | `enforcement = "monitor"` (ada peringatan saat start). |
 | Berhenti saat start: `unknown field` | Kunci salah ketik atau sudah dihapus. `monitor_only` diganti `enforcement`. |

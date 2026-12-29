@@ -26,6 +26,30 @@ impl ActorId {
             self.ip_prefix, self.ja4_hash, self.ja4h_hash, session
         )
     }
+
+    /// Inverse of [`Self::canonical_key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        let parts: Vec<&str> = key.split('|').collect();
+        let [ip_prefix, ja4, ja4h, session] = parts[..] else {
+            return None;
+        };
+        Some(Self {
+            ip_prefix: ip_prefix.to_string(),
+            ja4_hash: ja4.to_string(),
+            ja4h_hash: ja4h.to_string(),
+            session_token: (session != "-").then(|| session.to_string()),
+        })
+    }
+}
+
+/// Decision of the operator about one actor, overriding its score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManualRule {
+    /// Forward its requests.
+    Allow,
+    /// Send it to the labyrinth.
+    Trap,
 }
 
 /// Transport-layer metadata extracted from Plane 1 (eBPF/XDP) or socket fallback.

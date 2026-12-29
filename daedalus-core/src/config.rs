@@ -22,6 +22,8 @@ pub struct DaedalusConfig {
     #[serde(default)]
     pub metrics: MetricsConfig,
     #[serde(default)]
+    pub admin: AdminConfig,
+    #[serde(default)]
     pub canary: CanaryConfig,
     #[serde(default)]
     pub ebpf: EbpfConfig,
@@ -289,6 +291,28 @@ pub struct ExemptionsConfig {
 pub struct MetricsConfig {
     /// Internal address serving `/metrics` without authentication. Unset disables it.
     pub listen_addr: Option<String>,
+}
+
+/// Web console for the operator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Loopback address of the console. Unset disables it.
+    pub listen_addr: Option<String>,
+    /// Permit another address, for containers whose port is published to loopback only.
+    pub allow_non_loopback: bool,
+    /// Environment variable holding the login token.
+    pub token_env: String,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: None,
+            allow_non_loopback: false,
+            token_env: "DAEDALUS_ADMIN_TOKEN".to_string(),
+        }
+    }
 }
 
 /// How attackers reach the out-of-band canary listeners. Without `public_url` and

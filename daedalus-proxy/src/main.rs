@@ -5,7 +5,7 @@ use anyhow::Context;
 use daedalus_core::config::{DaedalusConfig, Enforcement};
 use daedalus_core::crypto::CryptoContext;
 use daedalus_proxy::ingress::IngressServer;
-use daedalus_proxy::{metrics, report, AppState};
+use daedalus_proxy::{admin, metrics, report, AppState};
 use daedalus_telemetry::CanaryCatcherServer;
 use tracing_subscriber::EnvFilter;
 
@@ -58,6 +58,14 @@ async fn main() -> anyhow::Result<()> {
                 tracing::error!(error = %err, "metrics listener exited");
             }
         });
+    }
+    if let Some((addr, token)) = admin::check(&state).context("configuring the admin console")? {
+        let started = std::net::TcpListener::bind(addr)
+            .and_then(|listener| admin::spawn(Arc::clone(&state), listener, &token));
+        match started {
+            Ok(()) => tracing::info!(%addr, "admin console started"),
+            Err(err) => tracing::error!(%addr, error = %err, "admin console not started"),
+        }
     }
     match state.config.server.enforcement {
         Enforcement::Monitor => {

@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{DefenseAction, DefenseMode, LabyrinthProfile, SignalVector, TcpMeta};
+use crate::types::{
+    DefenseAction, DefenseMode, LabyrinthProfile, ManualRule, SignalVector, TcpMeta,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventSeverity {
@@ -30,12 +32,24 @@ pub struct TtpEvent {
     /// What was done. Milder than `mode` suggests below full enforcement and for visitors who
     /// solved the challenge.
     pub action: DefenseAction,
+    /// The operator's rule that decided about `action`.
+    pub rule: Option<ManualRule>,
     /// Status code sent to the client.
     pub status: u16,
     /// The event stands for so many like it.
     pub sample_rate: u32,
     /// Labyrinth chosen for the actor, entered or not.
     pub profile: Option<LabyrinthProfile>,
+}
+
+/// Audit record of the operator console.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminEvent {
+    pub timestamp: DateTime<Utc>,
+    pub source_ip: String,
+    pub action: String,
+    pub actor_key: Option<String>,
+    pub detail: Option<String>,
 }
 
 /// Record of a honey-token handed to an actor, emitted once per token.

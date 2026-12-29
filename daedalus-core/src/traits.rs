@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use async_trait::async_trait;
 
 use crate::error::Result;
-use crate::events::{CanaryHitEvent, HoneyTokenEvent, TtpEvent};
+use crate::events::{AdminEvent, CanaryHitEvent, HoneyTokenEvent, TtpEvent};
 use crate::types::{
     BodyFacts, BotVerificationStatus, LabyrinthProfile, LabyrinthResponse, RequestContext,
     ResponseSummary, SignalVector, TcpMeta,
@@ -41,6 +41,8 @@ pub trait TelemetrySink: Send + Sync {
     fn emit_canary_hit(&self, event: CanaryHitEvent);
 
     fn emit_honey_token(&self, event: HoneyTokenEvent);
+
+    fn emit_admin(&self, _event: AdminEvent) {}
 
     /// Events lost so far because they came faster than they could be stored.
     fn dropped(&self) -> u64 {

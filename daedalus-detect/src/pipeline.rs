@@ -103,6 +103,18 @@ impl DetectionPipeline {
         self.scoring.pow_difficulty_bits(score)
     }
 
+    /// Current score and mode of an actor, if it is tracked.
+    pub fn standing(&self, actor: &ActorId) -> Option<(f64, DefenseMode)> {
+        let state = self.actor_scores.get(actor)?;
+        let score = self.scoring.decayed_score(&state, Instant::now());
+        Some((score, self.scoring.classify_mode(score)))
+    }
+
+    /// Reset an actor's score to zero.
+    pub fn forget(&self, actor: &ActorId) {
+        self.actor_scores.invalidate(actor);
+    }
+
     /// Tracked actors per `DefenseMode`, in the order of its variants. Visits all of them.
     pub fn actors_by_mode(&self) -> [u64; 4] {
         let now = Instant::now();

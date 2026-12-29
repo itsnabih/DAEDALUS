@@ -11,7 +11,7 @@ use daedalus_core::config::{DaedalusConfig, Enforcement};
 use daedalus_core::crypto::CryptoContext;
 use daedalus_proxy::ingress::IngressServer;
 use daedalus_proxy::report::Report;
-use daedalus_proxy::{metrics, AppState};
+use daedalus_proxy::{admin, metrics, AppState};
 use daedalus_telemetry::CanaryCatcherServer;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -904,6 +904,203 @@ async fn sampling_keeps_everything_suspicious() {
     assert!(report.contains("signals     dom_trap 1"), "{report}");
 }
 
+const ADMIN_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+struct AdminClient {
+    addr: SocketAddr,
+    session: String,
+}
+
+impl AdminClient {
+    async fn start(proxy: &Proxy) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        admin::spawn(Arc::clone(&proxy.state), listener, ADMIN_TOKEN).unwrap();
+        Self {
+            addr,
+            session: String::new(),
+        }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: Value) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("http://{}{path}", self.addr))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", self.session))
+            .body(Full::from(body.to_string()))
+            .unwrap();
+        let resp = client(false).request(req).await.unwrap();
+        (resp.status(), text(resp).await)
+    }
+
+    async fn login(&mut self, token: &str) -> StatusCode {
+        let (status, body) = self
+            .send("POST", "/api/login", serde_json::json!({"token": token}))
+            .await;
+        if status == StatusCode::OK {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            self.session = body["token"].as_str().unwrap().to_string();
+        }
+        status
+    }
+
+    async fn act(&self, path: &str, body: Value) {
+        assert_eq!(self.send("POST", path, body).await.0, StatusCode::OK);
+    }
+
+    async fn state(&self) -> Value {
+        let (status, body) = self.send("GET", "/api/state", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_str(&body).unwrap()
+    }
+}
+
+fn with_admin(config: &mut DaedalusConfig) {
+    config.admin.listen_addr = Some("127.0.0.1:0".to_string());
+}
+
+#[tokio::test]
+async fn admin_console_has_one_seat_and_reveals_nothing() {
+    let proxy = start_custom_proxy(start_upstream().await, None, with_admin).await;
+    let mut admin = AdminClient::start(&proxy).await;
+    let mut outsider = AdminClient {
+        addr: admin.addr,
+        session: String::new(),
+    };
+    for path in ["/", "/s.js", "/s.css", "/a/x/app.js", "/api/state", "/nope"] {
+        let (_, body) = outsider.send("GET", path, Value::Null).await;
+        let body = body.to_lowercase();
+        for word in ["daedalus", "labirin", "labyrinth", "honey"] {
+            assert!(!body.contains(word), "{path} reveals {word}");
+        }
+    }
+    for (method, path) in [
+        ("GET", "/api/state"),
+        ("POST", "/api/level"),
+        ("POST", "/api/rule"),
+    ] {
+        let (status, _) = outsider.send(method, path, Value::Null).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert_eq!(outsider.login("wrong").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(admin.login(ADMIN_TOKEN).await, StatusCode::OK);
+    assert_eq!(outsider.login(ADMIN_TOKEN).await, StatusCode::CONFLICT);
+    admin.state().await;
+    admin.act("/api/logout", serde_json::json!({})).await;
+    let (status, _) = admin.send("GET", "/api/state", Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(outsider.login(ADMIN_TOKEN).await, StatusCode::OK);
+
+    // The public listener knows nothing of it.
+    for path in ["/api/login", "/api/state", "/s.js"] {
+        assert!(proxy.reaches_backend(path).await, "{path}");
+    }
+    proxy.state.telemetry.flush().await;
+    let log = std::fs::read_to_string(&proxy.state.config.telemetry.jsonl_path).unwrap();
+    for action in ["login-failed", "login-refused", "login", "logout"] {
+        assert!(
+            log.contains(&format!("\"action\":\"{action}\"")),
+            "{action}"
+        );
+    }
+    assert!(!log.contains(ADMIN_TOKEN) && !log.contains(&outsider.session));
+}
+
+#[tokio::test]
+async fn unsafe_admin_settings_are_refused() {
+    let start = |listen_addr: &'static str, remote, token_env: &'static str| async move {
+        let proxy = start_custom_proxy(start_upstream().await, None, move |config| {
+            config.admin.listen_addr = Some(listen_addr.to_string());
+            config.admin.allow_non_loopback = remote;
+            config.admin.token_env = token_env.to_string();
+        })
+        .await;
+        admin::check(&proxy.state).map(|console| console.is_some())
+    };
+    std::env::set_var("ADMIN_TEST_GOOD", ADMIN_TOKEN);
+    std::env::set_var("ADMIN_TEST_SHORT", "short");
+    std::env::set_var(
+        "ADMIN_TEST_PLACEHOLDER",
+        format!("replace-with-{ADMIN_TOKEN}"),
+    );
+    let local = "127.0.0.1:9200";
+    assert!(start(local, false, "ADMIN_TEST_GOOD").await.unwrap());
+    assert!(start("0.0.0.0:9200", true, "ADMIN_TEST_GOOD")
+        .await
+        .unwrap());
+    assert!(start("0.0.0.0:9200", false, "ADMIN_TEST_GOOD")
+        .await
+        .is_err());
+    assert!(start("nonsense", false, "ADMIN_TEST_GOOD").await.is_err());
+    for name in [
+        "ADMIN_TEST_SHORT",
+        "ADMIN_TEST_PLACEHOLDER",
+        "ADMIN_TEST_UNSET",
+    ] {
+        assert!(start(local, false, name).await.is_err(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn admin_actions_take_effect_immediately() {
+    let proxy = start_custom_proxy(start_upstream().await, None, with_admin).await;
+    let mut admin = AdminClient::start(&proxy).await;
+    assert_eq!(admin.login(ADMIN_TOKEN).await, StatusCode::OK);
+    let html = text(proxy.get("/shop").await).await;
+    proxy.get(&find_url(&html, "/_s/")).await;
+    assert!(!proxy.reaches_backend("/fast").await);
+
+    let state = admin.state().await;
+    let suspect = &state["suspects"][0];
+    assert_eq!(suspect["mode"], 3, "{state}");
+    assert_eq!(suspect["signals"]["dom_trap"], 1);
+    let actor = suspect["actor"].clone();
+    let rule = |rule: Value| serde_json::json!({"actor": actor, "rule": rule, "minutes": 60});
+
+    admin.act("/api/rule", rule("allow".into())).await;
+    assert!(proxy.reaches_backend("/fast").await);
+    admin.act("/api/rule", rule(Value::Null)).await;
+    assert!(!proxy.reaches_backend("/fast").await);
+    admin
+        .act("/api/level", serde_json::json!({"level": "monitor"}))
+        .await;
+    assert!(proxy.reaches_backend("/fast").await);
+    admin.act("/api/rule", rule("trap".into())).await;
+    assert!(
+        !proxy.reaches_backend("/fast").await,
+        "explicit even when monitoring"
+    );
+    admin.act("/api/rule", rule(Value::Null)).await;
+    admin
+        .act("/api/level", serde_json::json!({"level": "full"}))
+        .await;
+    assert!(!proxy.reaches_backend("/fast").await);
+    admin
+        .act("/api/reset", serde_json::json!({"actor": actor}))
+        .await;
+    assert!(proxy.reaches_backend("/fast").await);
+
+    for (path, body) in [
+        ("/api/level", serde_json::json!({"level": "off"})),
+        (
+            "/api/rule",
+            serde_json::json!({"actor": "x", "rule": "allow", "minutes": 5}),
+        ),
+        (
+            "/api/rule",
+            serde_json::json!({"actor": actor, "rule": "allow", "minutes": 0}),
+        ),
+        (
+            "/api/rule",
+            serde_json::json!({"actor": actor, "rule": "allow", "minutes": 99999}),
+        ),
+        ("/api/reset", serde_json::json!({"actor": "x".repeat(5000)})),
+    ] {
+        assert_eq!(admin.send("POST", path, body).await.0, 400, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn metrics_reflect_traffic() {
     let proxy = start_proxy(start_upstream().await, None).await;
@@ -1013,7 +1210,16 @@ async fn latency_overhead_below_2ms() {
         times
     }
     let upstream = start_upstream().await;
-    let proxy = start_proxy(upstream, None).await;
+    let proxy = start_custom_proxy(upstream, None, with_admin).await;
+    // An operator is watching all the while.
+    let mut admin = AdminClient::start(&proxy).await;
+    assert_eq!(admin.login(ADMIN_TOKEN).await, StatusCode::OK);
+    tokio::spawn(async move {
+        loop {
+            admin.state().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
     for (path, name, pct) in [
         ("/fast", "plain p50", 50),
         ("/fast", "plain p99", 99),

@@ -69,6 +69,13 @@ normal_sample_rate = 1 # log inconspicuous requests of one in N actors only
 [metrics]
 # listen_addr = "127.0.0.1:9100"
 
+# Optional: web console to watch actors and act on them. Needs DAEDALUS_ADMIN_TOKEN and
+# accepts one session at a time. Reach it through an SSH tunnel:
+#   ssh -L 9200:127.0.0.1:9200 server     then open http://127.0.0.1:9200
+[admin]
+# listen_addr = "127.0.0.1:9200"
+# allow_non_loopback = true   # only in a container with the port published to 127.0.0.1
+
 # Optional: embed callback addresses in honey-tokens. Use a domain unrelated to the site.
 [canary]
 # public_url = "http://canary.example.net:9090"  # reaches server.canary_listen_addr
