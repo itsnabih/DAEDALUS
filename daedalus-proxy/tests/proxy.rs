@@ -11,6 +11,7 @@ use daedalus_core::config::DaedalusConfig;
 use daedalus_core::crypto::CryptoContext;
 use daedalus_proxy::ingress::IngressServer;
 use daedalus_proxy::AppState;
+use daedalus_telemetry::CanaryCatcherServer;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -22,8 +23,10 @@ use hyper::{Request, Response, StatusCode, Version};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 type Body = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
@@ -152,6 +155,14 @@ impl Drop for TempDir {
 }
 
 async fn start_proxy(upstream: SocketAddr, tls: Option<(String, String)>) -> Proxy {
+    start_custom_proxy(upstream, tls, |_| {}).await
+}
+
+async fn start_custom_proxy(
+    upstream: SocketAddr,
+    tls: Option<(String, String)>,
+    customize: impl FnOnce(&mut DaedalusConfig),
+) -> Proxy {
     let dir = TempDir::new();
     let mut config = DaedalusConfig::default();
     config.server.upstream_addr = format!("http://{upstream}");
@@ -163,6 +174,7 @@ async fn start_proxy(upstream: SocketAddr, tls: Option<(String, String)>) -> Pro
         config.server.tls_cert_path = Some(dir.file("cert.pem"));
         config.server.tls_key_path = Some(dir.file("key.pem"));
     }
+    customize(&mut config);
     let state = Arc::new(AppState::from_config(config, CryptoContext::new(vec![7; 32])).await);
     let server = IngressServer::new(Arc::clone(&state)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -510,6 +522,223 @@ async fn bypass_header_exempts_authorized_testers() {
         assert!(resp.headers().contains_key("x-backend"));
     }
     assert!(proxy.reaches_backend("/fast").await);
+}
+
+impl Proxy {
+    /// Telemetry documents, once one satisfies `wanted`.
+    async fn telemetry_with(&self, wanted: impl Fn(&Value) -> bool) -> Vec<Value> {
+        for _ in 0..100 {
+            let log = std::fs::read_to_string(self._dir.file("events.jsonl")).unwrap_or_default();
+            let events: Vec<Value> = log
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if events.iter().any(&wanted) {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("expected telemetry event never appeared");
+    }
+}
+
+#[tokio::test]
+async fn solving_the_challenge_restores_access() {
+    // Thresholds below zero put every fresh actor into SoftFriction.
+    let proxy = start_custom_proxy(start_upstream().await, None, |config| {
+        config.scoring.threshold_shadow = -0.2;
+        config.scoring.threshold_friction = -0.1;
+    })
+    .await;
+    let get = |accept: &'static str, cookie: String| {
+        let req = Request::get(format!("http://{}/fast", proxy.addr))
+            .header("accept", accept)
+            .header("cookie", cookie)
+            .body(Full::default())
+            .unwrap();
+        client(false).request(req)
+    };
+    let script = get("*/*", String::new()).await.unwrap();
+    assert_eq!(script.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let page = get("text/html", String::new()).await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = text(page).await;
+    let challenge = html
+        .split("c=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let bits: u32 = challenge.split('.').nth(1).unwrap().parse().unwrap();
+
+    let submit = |solution: String| {
+        let req = Request::post(format!("http://{}/_b/clear", proxy.addr))
+            .header("accept", "*/*")
+            .body(Full::from(solution))
+            .unwrap();
+        client(false).request(req)
+    };
+    let wrong = submit("1.0.00:00000000".to_string()).await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let solution = (0u32..)
+        .map(|nonce| format!("{challenge}:{nonce:08x}"))
+        .find(|s| {
+            let digest = Sha256::digest(s.as_bytes());
+            u32::from_be_bytes(digest[..4].try_into().unwrap()).leading_zeros() >= bits
+        })
+        .unwrap();
+    let cleared = submit(solution).await.unwrap();
+    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
+    let cookie = cleared.headers()["set-cookie"].to_str().unwrap();
+    let pair = cookie.split(';').next().unwrap().to_string();
+    let resp = get("*/*", pair).await.unwrap();
+    assert!(resp.headers().contains_key("x-backend"));
+}
+
+/// Phase 4 acceptance: tokens lifted from the poisoned bundle identify their recipient.
+#[tokio::test]
+async fn stolen_honey_tokens_are_attributed() {
+    let proxy = start_custom_proxy(start_upstream().await, None, |config| {
+        config.canary.public_url = Some("http://canary.test".into());
+        config.canary.dns_zone = Some("t.canary.test".into());
+        config.canary.dns_answer = Some([192, 0, 2, 1].into());
+    })
+    .await;
+    let catcher = CanaryCatcherServer::new(
+        String::new(),
+        proxy.state.config.canary.clone(),
+        Arc::clone(&proxy.state.honey),
+        Arc::clone(&proxy.state.telemetry),
+    );
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (http_addr, dns_addr) = (http.local_addr().unwrap(), dns.local_addr().unwrap());
+    tokio::spawn(catcher.serve(http, Some(dns)));
+
+    proxy.get("/_s/x").await;
+    let js = text(proxy.get("/static/app.js").await).await;
+    let quoted = |before: &str| {
+        let rest = js
+            .split(before)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{before}"));
+        rest.split('"').next().unwrap().to_string()
+    };
+
+    // Use every stolen credential the way its real counterpart would be used.
+    let requests = [
+        ("/x", format!("Bearer {}", quoted("token:\""))),
+        (
+            "/x",
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}/20260101/s3",
+                quoted("accessKeyId:\"")
+            ),
+        ),
+        ("/v1/charges", format!("Bearer {}", quoted("n=\""))),
+        (
+            quoted("e.hook=\"http://canary.test").as_str(),
+            "none".to_string(),
+        ),
+    ]
+    .map(|(path, authorization)| {
+        Request::get(format!("http://{http_addr}{path}"))
+            .header("authorization", authorization)
+            .body(Full::default())
+            .unwrap()
+    });
+    for request in requests {
+        client(false).request(request).await.unwrap();
+    }
+    let host = quoted("e.cdn=\"https://");
+    let mut packet = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in host.trim_end_matches('/').split('.') {
+        packet.push(label.len() as u8);
+        packet.extend(label.as_bytes());
+    }
+    packet.extend([0, 0, 1, 0, 1]);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(&packet, dns_addr).await.unwrap();
+    let mut reply = [0u8; 512];
+    let len = socket.recv(&mut reply).await.unwrap();
+    assert!(reply[..len].ends_with(&[192, 0, 2, 1]));
+
+    let events = proxy
+        .telemetry_with(|e| {
+            e["daedalus"]["honey_token"]["kind"] == "dns_name"
+                && e["event"]["action"] == "honey-token-used"
+        })
+        .await;
+    let thief = events
+        .iter()
+        .find(|e| e["url"]["path"] == "/static/app.js")
+        .unwrap()["daedalus"]["actor"]
+        .clone();
+    let hits: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"]["action"] == "honey-token-used")
+        .collect();
+    let mut kinds: Vec<&str> = hits
+        .iter()
+        .map(|e| e["daedalus"]["honey_token"]["kind"].as_str().unwrap())
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            "aws_access_key",
+            "dns_name",
+            "jwt",
+            "stripe_key",
+            "webhook_url"
+        ]
+    );
+    assert!(thief.is_string());
+    assert!(hits.iter().all(|e| e["daedalus"]["actor"] == thief));
+}
+
+#[tokio::test]
+async fn telemetry_reaches_an_otlp_collector() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            let service = service_fn(move |req: Request<Incoming>| {
+                let tx = tx.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    tx.send((path, body)).unwrap();
+                    Ok::<_, Infallible>(Response::new(Full::<Bytes>::default()))
+                }
+            });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service),
+            );
+        }
+    });
+    let proxy = start_custom_proxy(start_upstream().await, None, |config| {
+        config.telemetry.otlp_endpoint = format!("http://{addr}");
+    })
+    .await;
+    proxy.get("/fast").await;
+    let (path, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(path, "/v1/logs");
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let log = &body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+    assert_eq!(log["severityNumber"], 9);
+    assert!(log["body"]["stringValue"]
+        .as_str()
+        .unwrap()
+        .contains("/fast"));
 }
 
 /// Phase 1 acceptance: added latency below 2 ms.

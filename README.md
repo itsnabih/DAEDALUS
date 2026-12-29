@@ -62,11 +62,22 @@ Lalu aktifkan integrasi user-space di `daedalus-proxy`:
 cargo build --release --features ebpf
 ```
 
+### Rebuild Modul PoW WebAssembly
+
+Modul siap pakai sudah ada di `daedalus-labyrinth/assets/pow.wasm`. Hanya perlu di-build ulang jika `daedalus-pow-wasm` berubah:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cd daedalus-pow-wasm
+cargo build --release --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/daedalus_pow_wasm.wasm ../daedalus-labyrinth/assets/pow.wasm
+```
+
 ## Roadmap Implementasi
 
 - [x] **Scaffold Awal**: Struktur multi-crate workspace, kontrak trait, math `S(t)`, codec kriptografi/canary, konfigurasi TOML, dan Dockerfile.
 - [x] **Phase 1**: Transparent HTTP/1.1 & HTTP/2 reverse proxy di `daedalus-proxy` (TLS opsional + JA4, WebSocket, kalibrasi mimicry) + verifikasi latency `< 2 ms`.
 - [x] **Phase 2**: Mesin deteksi `fuzzer`, `cadence`, `rmc`, `state_graph`, `headless`, `lol_html` tripwire, dan FCrDNS `verified_bots`.
 - [x] **Phase 3**: Seluruh generator labirin aktif (`api_labyrinth`, `anti_calibration`, `chimera`, `js_poison`, `html_labyrinth`, `browser_drain`, `trickle`).
-- [ ] **Phase 4**: Dynamic Wasm PoW (`wasm_pow`), `AsyncJsonlLogger`, dan `CanaryCatcherServer`.
+- [x] **Phase 4**: Dynamic Wasm PoW (`wasm_pow`), `AsyncJsonlLogger`, dan `CanaryCatcherServer`.
 - [ ] **Phase 5**: Program XDP `daedalus-ebpf` (`--features ebpf`), hardening seccomp/non-root, dan stress test 10k req/s.

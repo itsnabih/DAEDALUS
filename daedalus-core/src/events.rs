@@ -20,6 +20,7 @@ pub struct TtpEvent {
     pub actor_key: String,
     pub client_ip: String,
     pub ja4h: String,
+    pub user_agent: Option<String>,
     pub method: String,
     pub path: String,
     pub mode: DefenseMode,
@@ -29,13 +30,26 @@ pub struct TtpEvent {
     pub profile: Option<LabyrinthProfile>,
 }
 
+/// Record of a honey-token handed to an actor, emitted once per token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoneyTokenEvent {
+    pub timestamp: DateTime<Utc>,
+    pub token: String,
+    pub kind: String,
+    pub actor_key: String,
+}
+
 /// Attribution record emitted when an external entity triggers a honey-token or
 /// OOB webhook canary served by Plane 4.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanaryHitEvent {
     pub timestamp: DateTime<Utc>,
     pub canary_kind: String,
-    pub attributed_actor_key: String,
+    pub token: String,
+    /// `None` for tokens issued before the last restart; join on `token` in the log.
+    pub attributed_actor_key: Option<String>,
+    /// `http` or `dns`.
+    pub channel: String,
     pub source_ip: String,
     pub request_path: String,
     pub user_agent: Option<String>,

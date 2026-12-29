@@ -34,7 +34,8 @@ async fn main() -> anyhow::Result<()> {
 
     let canary_server = CanaryCatcherServer::new(
         state.config.server.canary_listen_addr.clone(),
-        Arc::clone(&state.crypto),
+        state.config.canary.clone(),
+        Arc::clone(&state.honey),
         Arc::clone(&state.telemetry),
     );
     tokio::spawn(async move {

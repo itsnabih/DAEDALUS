@@ -36,7 +36,14 @@ allowed_suffixes = [".googlebot.com", ".search.msn.com", ".applebot.apple.com"]
 
 [telemetry]
 jsonl_path = "/var/log/daedalus/ttp_events.jsonl"
-otlp_endpoint = "" # Optional: "http://127.0.0.1:4317"
+otlp_endpoint = "" # Optional OTLP/HTTP collector: "http://127.0.0.1:4318"
+
+# Optional: embed callback addresses in honey-tokens. Use a domain unrelated to the site.
+[canary]
+# public_url = "http://canary.example.net:9090"  # reaches server.canary_listen_addr
+# dns_listen_addr = "0.0.0.0:5353"               # forward public UDP port 53 here
+# dns_zone = "t.example.net"                     # NS record must point to this host
+# dns_answer = "192.0.2.10"
 
 [hardening]
 enable_backend_mimicry = true

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use daedalus_core::config::DaedalusConfig;
 use daedalus_core::crypto::CryptoContext;
+use daedalus_core::honey::HoneyForge;
 use daedalus_core::traits::{BotVerifier, DetectionEngine, TcpMetaProvider, TelemetrySink};
 use daedalus_detect::{
     CadenceEngine, DetectionPipeline, FuzzerEngine, HeadlessEngine, RmcEngine, StateGraphEngine,
@@ -33,6 +34,7 @@ pub struct AppState {
     pub crypto: Arc<CryptoContext>,
     pub detection: Arc<DetectionPipeline>,
     pub labyrinth: Arc<LabyrinthEngine>,
+    pub honey: Arc<HoneyForge>,
     pub telemetry: Arc<dyn TelemetrySink>,
     pub bot_verifier: Arc<dyn BotVerifier>,
     pub tcp_meta: Arc<dyn TcpMetaProvider>,
@@ -45,6 +47,13 @@ impl AppState {
     pub async fn from_config(config: DaedalusConfig, crypto: CryptoContext) -> Self {
         let crypto = Arc::new(crypto);
         let limits = &config.limits;
+        let telemetry: Arc<dyn TelemetrySink> =
+            Arc::new(AsyncJsonlLogger::spawn(&config.telemetry));
+        let honey = Arc::new(HoneyForge::new(
+            Arc::clone(&crypto),
+            Arc::clone(&telemetry),
+            config.canary.clone(),
+        ));
         let mimicry =
             BackendMimicryProfile::calibrate(&config.server.upstream_addr, &config.hardening).await;
         let engines: Vec<Arc<dyn DetectionEngine>> = vec![
@@ -62,12 +71,13 @@ impl AppState {
                 engines,
             )),
             labyrinth: Arc::new(LabyrinthEngine::new(
-                Arc::clone(&crypto),
+                Arc::clone(&honey),
                 config.labyrinth.clone(),
                 limits,
                 mimicry.json_error_envelope.as_deref(),
             )),
-            telemetry: Arc::new(AsyncJsonlLogger::spawn(&config.telemetry)),
+            honey,
+            telemetry,
             bot_verifier: Arc::new(VerifiedBotChecker::new(&config.verified_bots)),
             tcp_meta: ebpf_bridge::default_provider(),
             mimicry,

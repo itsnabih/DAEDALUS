@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use daedalus_core::crypto::CryptoContext;
 use daedalus_core::error::Result;
+use daedalus_core::honey::HoneyForge;
 use daedalus_core::traits::LabyrinthGenerator;
 use daedalus_core::types::{LabyrinthProfile, LabyrinthResponse, RequestContext};
 use rand::Rng;
@@ -11,7 +12,6 @@ use rand_chacha::ChaCha8Rng;
 use serde_json::{json, Map, Value};
 
 use crate::prose;
-use crate::tokens;
 use crate::world::World;
 
 /// Labyrinth depth from which responses carry a bulky `audit_trace`.
@@ -23,14 +23,16 @@ const MAX_LEDGER_SEGMENTS: usize = 10;
 /// and context-window inflation generator for autonomous AI pentesting agents.
 pub struct ApiLabyrinthGenerator {
     crypto: Arc<CryptoContext>,
+    honey: Arc<HoneyForge>,
     /// JSON error object of the real backend, whose shape the fake errors imitate.
     envelope: Option<Map<String, Value>>,
 }
 
 impl ApiLabyrinthGenerator {
-    pub fn new(crypto: Arc<CryptoContext>, error_envelope: Option<&str>) -> Self {
+    pub fn new(honey: Arc<HoneyForge>, error_envelope: Option<&str>) -> Self {
         Self {
-            crypto,
+            crypto: Arc::clone(honey.crypto()),
+            honey,
             envelope: error_envelope.and_then(|raw| serde_json::from_str(raw).ok()),
         }
     }
@@ -143,8 +145,11 @@ impl ApiLabyrinthGenerator {
             "redacted_fields": ["counterparty"],
             "links": {"unredacted": next},
             "service_token":
-                tokens::jwt(&self.crypto, &ctx.actor_id, &world.issuer, world.scope),
+                self.honey.jwt(&ctx.actor_id, &world.issuer, world.scope),
         });
+        if let Some(url) = self.honey.webhook_url(&ctx.actor_id) {
+            body["notify_url"] = url.into();
+        }
         // Both credentials were accepted to get here, hence the 2.
         if 2 + ledger_segments >= INFLATION_DEPTH {
             body["audit_trace"] = audit_trace(rng);

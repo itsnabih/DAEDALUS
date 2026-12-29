@@ -1,5 +1,6 @@
 /target
 /daedalus-ebpf/target
+/daedalus-pow-wasm/target
 **/*.rs.bk
 *.jsonl
 .env

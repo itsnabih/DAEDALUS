@@ -18,6 +18,7 @@ COPY daedalus-core/src daedalus-core/src
 COPY daedalus-ebpf-common/src daedalus-ebpf-common/src
 COPY daedalus-detect/src daedalus-detect/src
 COPY daedalus-labyrinth/src daedalus-labyrinth/src
+COPY daedalus-labyrinth/assets daedalus-labyrinth/assets
 COPY daedalus-telemetry/src daedalus-telemetry/src
 COPY daedalus-proxy/src daedalus-proxy/src
 COPY config config

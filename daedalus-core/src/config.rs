@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,8 @@ pub struct DaedalusConfig {
     pub labyrinth: LabyrinthConfig,
     pub verified_bots: VerifiedBotsConfig,
     pub telemetry: TelemetryConfig,
+    #[serde(default)]
+    pub canary: CanaryConfig,
     #[serde(default)]
     pub hardening: HardeningConfig,
 }
@@ -162,6 +165,21 @@ impl Default for TelemetryConfig {
             otlp_endpoint: String::new(),
         }
     }
+}
+
+/// How attackers reach the out-of-band canary listeners. Without `public_url` and
+/// `dns_zone`, honey-tokens carry no callback address.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CanaryConfig {
+    /// Public base URL of `server.canary_listen_addr`.
+    pub public_url: Option<String>,
+    /// UDP address of the canary DNS server.
+    pub dns_listen_addr: Option<String>,
+    /// Zone delegated to the canary DNS server.
+    pub dns_zone: Option<String>,
+    /// A record returned for names in the zone.
+    pub dns_answer: Option<Ipv4Addr>,
 }
 
 /// Hardening & anti-fingerprinting guardrails (Blueprint §8).

@@ -8,7 +8,8 @@ pub mod html_labyrinth;
 pub mod js_poison;
 mod prose;
 pub mod router;
-mod tokens;
+#[cfg(test)]
+mod test_util;
 pub mod trickle;
 pub mod wasm_pow;
 mod world;

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use daedalus_core::crypto::CryptoContext;
 use daedalus_core::error::Result;
+use daedalus_core::honey::HoneyForge;
 use daedalus_core::traits::LabyrinthGenerator;
 use daedalus_core::types::{LabyrinthProfile, LabyrinthResponse, RequestContext};
 use rand::Rng;
@@ -10,18 +11,21 @@ use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde_json::json;
 
-use crate::tokens;
 use crate::world::World;
 
 /// Synthetic minified JavaScript & `.js.map` generator embedding fake internal routes and
 /// honey-tokens tied to the originating `actor_id` for Plane 5 attribution.
 pub struct PoisonedJsGenerator {
     crypto: Arc<CryptoContext>,
+    honey: Arc<HoneyForge>,
 }
 
 impl PoisonedJsGenerator {
-    pub fn new(crypto: Arc<CryptoContext>) -> Self {
-        Self { crypto }
+    pub fn new(honey: Arc<HoneyForge>) -> Self {
+        Self {
+            crypto: Arc::clone(honey.crypto()),
+            honey,
+        }
     }
 
     pub fn is_script_path(path: &str) -> bool {
@@ -37,11 +41,17 @@ impl PoisonedJsGenerator {
              t={{accessKeyId:\"{}\",secretAccessKey:\"{}\",region:\"eu-west-1\"}},n=\"{}\";",
             world.base,
             world.scope,
-            tokens::jwt(&self.crypto, actor, &world.issuer, world.scope),
-            tokens::aws_access_key(&self.crypto, actor),
-            tokens::aws_secret_key(&self.crypto, actor),
-            tokens::stripe_key(&self.crypto, actor),
+            self.honey.jwt(actor, &world.issuer, world.scope),
+            self.honey.aws_access_key(actor),
+            self.honey.aws_secret_key(actor),
+            self.honey.stripe_key(actor),
         );
+        if let Some(url) = self.honey.webhook_url(actor) {
+            js.push_str(&format!("e.hook=\"{url}\";"));
+        }
+        if let Some(host) = self.honey.dns_host(actor) {
+            js.push_str(&format!("e.cdn=\"https://{host}/\";"));
+        }
         for (i, endpoint) in world.endpoints.iter().enumerate() {
             js.push_str(&format!(
                 "function r{i}(r,o){{return fetch(\"{}{}\".replace(\"{{id}}\",r),\
@@ -74,7 +84,7 @@ impl PoisonedJsGenerator {
              export const AWS_ACCESS_KEY_ID = \"{}\";\nexport const LEDGER = \"{}\";\n",
             world.base,
             world.scope,
-            tokens::aws_access_key(&self.crypto, &ctx.actor_id),
+            self.honey.aws_access_key(&ctx.actor_id),
             world.ledger,
         )];
         let mut resources: Vec<&str> = world.endpoints.iter().map(|e| e.resource).collect();

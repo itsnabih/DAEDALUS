@@ -42,7 +42,8 @@ impl CryptoContext {
         Ok(Self::new(val.into_bytes()))
     }
 
-    fn hmac_bytes(&self, payload: &[u8]) -> [u8; 32] {
+    /// Raw HMAC-SHA256 of `payload`.
+    pub fn mac(&self, payload: &[u8]) -> [u8; 32] {
         let mut mac =
             HmacSha256::new_from_slice(&self.secret).expect("HMAC accepts keys of any length");
         mac.update(payload);
@@ -55,7 +56,7 @@ impl CryptoContext {
     /// Derive a deterministic 32-byte seed from `(actor_id, url_path)`.
     pub fn derive_seed(&self, actor_id: &ActorId, url_path: &str) -> [u8; 32] {
         let material = format!("seed:{}:{}", actor_id.canonical_key(), url_path);
-        self.hmac_bytes(material.as_bytes())
+        self.mac(material.as_bytes())
     }
 
     /// Construct a deterministic `ChaCha8Rng` seeded from `(actor_id, url_path)`.
@@ -66,7 +67,7 @@ impl CryptoContext {
 
     /// Compute a hex-encoded HMAC-SHA256 tag for an arbitrary payload.
     pub fn sign_token(&self, payload: &[u8]) -> String {
-        hex::encode(self.hmac_bytes(payload))
+        hex::encode(self.mac(payload))
     }
 
     /// Constant-time verification of a hex-encoded HMAC-SHA256 tag.
@@ -100,7 +101,7 @@ impl CryptoContext {
     /// `canary_catcher` can attribute external hits back to the originating actor.
     pub fn encode_canary(&self, actor_key: &str, kind: &str) -> String {
         let body = format!("{}\n{}", kind, actor_key);
-        let tag = self.hmac_bytes(body.as_bytes());
+        let tag = self.mac(body.as_bytes());
         let mut buf = Vec::with_capacity(body.len() + 1 + CANARY_TAG_BYTES);
         buf.extend_from_slice(body.as_bytes());
         buf.push(0u8);
@@ -122,7 +123,7 @@ impl CryptoContext {
         let body = &raw[..split];
         let tag = &raw[split + 1..];
 
-        let expected = self.hmac_bytes(body);
+        let expected = self.mac(body);
         // Constant-time comparison over truncated tag bytes
         let mut diff = 0u8;
         for (a, b) in expected[..CANARY_TAG_BYTES].iter().zip(tag.iter()) {

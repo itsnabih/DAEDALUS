@@ -1,0 +1,20 @@
+# Browser-side Proof-of-Work solver, embedded by `daedalus-labyrinth` as a prebuilt module.
+# Excluded from the workspace so normal builds need no wasm toolchain. To rebuild:
+#   cargo build --release --target wasm32-unknown-unknown
+#   cp target/wasm32-unknown-unknown/release/daedalus_pow_wasm.wasm ../daedalus-labyrinth/assets/pow.wasm
+
+[package]
+name = "daedalus-pow-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

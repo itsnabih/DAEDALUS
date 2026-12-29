@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use async_trait::async_trait;
 
 use crate::error::Result;
-use crate::events::{CanaryHitEvent, TtpEvent};
+use crate::events::{CanaryHitEvent, HoneyTokenEvent, TtpEvent};
 use crate::types::{
     BodyFacts, BotVerificationStatus, LabyrinthProfile, LabyrinthResponse, RequestContext,
     ResponseSummary, SignalVector, TcpMeta,
@@ -33,12 +33,13 @@ pub trait LabyrinthGenerator: Send + Sync {
         -> Result<LabyrinthResponse>;
 }
 
-/// Plane 5 extension point for non-blocking telemetry sinks.
-#[async_trait]
+/// Plane 5 extension point for telemetry sinks. Called on the hot path: must not block.
 pub trait TelemetrySink: Send + Sync {
-    async fn emit_ttp(&self, event: TtpEvent);
+    fn emit_ttp(&self, event: TtpEvent);
 
-    async fn emit_canary_hit(&self, event: CanaryHitEvent);
+    fn emit_canary_hit(&self, event: CanaryHitEvent);
+
+    fn emit_honey_token(&self, event: HoneyTokenEvent);
 }
 
 /// Plane 1 bridge implemented by the Linux eBPF map reader or a cross-platform fallback.

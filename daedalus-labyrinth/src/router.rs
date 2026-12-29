@@ -4,6 +4,7 @@ use std::sync::Arc;
 use daedalus_core::config::{LabyrinthConfig, LimitsConfig};
 use daedalus_core::crypto::CryptoContext;
 use daedalus_core::error::{DaedalusError, Result};
+use daedalus_core::honey::HoneyForge;
 use daedalus_core::traits::LabyrinthGenerator;
 use daedalus_core::types::{LabyrinthProfile, LabyrinthResponse, RequestContext};
 
@@ -28,23 +29,24 @@ pub struct LabyrinthEngine {
 impl LabyrinthEngine {
     /// `error_envelope` is a sampled JSON error body of the real backend to imitate.
     pub fn new(
-        crypto: Arc<CryptoContext>,
+        honey: Arc<HoneyForge>,
         config: LabyrinthConfig,
         limits: &LimitsConfig,
         error_envelope: Option<&str>,
     ) -> Self {
+        let crypto = Arc::clone(honey.crypto());
         let generators: [Arc<dyn LabyrinthGenerator>; 5] = [
             Arc::new(ApiLabyrinthGenerator::new(
-                Arc::clone(&crypto),
+                Arc::clone(&honey),
                 error_envelope,
             )),
             Arc::new(AntiCalibrationGenerator::new(Arc::clone(&crypto))),
-            Arc::new(TechStackChimeraGenerator::new(Arc::clone(&crypto))),
+            Arc::new(TechStackChimeraGenerator::new(Arc::clone(&honey))),
             Arc::new(HtmlLabyrinthGenerator::new(
                 Arc::clone(&crypto),
                 config.enable_headless_gzip_drain,
             )),
-            Arc::new(PoisonedJsGenerator::new(Arc::clone(&crypto))),
+            Arc::new(PoisonedJsGenerator::new(honey)),
         ];
         Self {
             trickle: Arc::new(TrickleController::new(limits, &config)),
@@ -107,44 +109,20 @@ impl LabyrinthEngine {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::time::Instant;
 
-    use daedalus_core::types::{ActorId, BotVerificationStatus, LabyrinthBody};
+    use daedalus_core::types::LabyrinthBody;
     use serde_json::Value;
 
     use super::*;
+    use crate::test_util::{honey, request};
 
     fn engine() -> LabyrinthEngine {
         LabyrinthEngine::new(
-            Arc::new(CryptoContext::new(vec![3; 32])),
+            honey(),
             LabyrinthConfig::default(),
             &LimitsConfig::default(),
             Some(r#"{"status":404,"error":"nope"}"#),
         )
-    }
-
-    fn request(path: &str) -> RequestContext {
-        RequestContext {
-            client_ip: [203, 0, 113, 7].into(),
-            actor_id: ActorId {
-                ip_prefix: "203.0.113.0/24".into(),
-                ja4_hash: "plain_http".into(),
-                ja4h_hash: "h".into(),
-                session_token: None,
-            },
-            method: "GET".into(),
-            path: path.into(),
-            query: None,
-            user_agent: None,
-            headers: Vec::new(),
-            body: Default::default(),
-            tcp_meta: None,
-            bot_status: BotVerificationStatus::NotBot,
-            bypass_authenticated: false,
-            beacon_verified: false,
-            labyrinth_url: false,
-            received_at: Instant::now(),
-        }
     }
 
     async fn serve(ctx: &RequestContext, profile: LabyrinthProfile) -> (LabyrinthResponse, String) {

@@ -9,6 +9,7 @@ use daedalus_core::events::{EventSeverity, TtpEvent};
 use daedalus_core::types::{
     DefenseAction, DefenseMode, LabyrinthResponse, RequestContext, ResponseSummary,
 };
+use daedalus_labyrinth::wasm_pow::CLEARANCE_PATH;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -38,6 +39,7 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Larger request bodies are streamed without inspection.
 const MAX_INSPECTED_BODY: usize = 64 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SOLUTION: usize = 512;
 const MAX_ROBOTS_TXT: usize = 512 * 1024;
 const H2_KEEP_ALIVE: Duration = Duration::from_secs(30);
 
@@ -251,7 +253,22 @@ async fn handle_request(
         return Ok(upstream.forward(req, &conn, false).await);
     }
 
-    let decision = state.detection.evaluate_request(&ctx).await;
+    let now_unix = Utc::now().timestamp().unsigned_abs();
+    if ctx.path == CLEARANCE_PATH && req.method() == Method::POST {
+        return Ok(redeem_clearance(req, &ctx, &state, conn.is_tls, now_unix).await);
+    }
+
+    let mut decision = state.detection.evaluate_request(&ctx).await;
+    // Solving the challenge buys access for a while. Detection continues, so an actor that
+    // keeps misbehaving still ends up in the labyrinth.
+    if matches!(decision.action, DefenseAction::ServeWasmPow { .. })
+        && state.labyrinth.wasm_pow.is_cleared(&ctx, now_unix)
+    {
+        decision.action = DefenseAction::ForwardToUpstream {
+            inject_tripwires: true,
+            harvest_ids: true,
+        };
+    }
 
     let (response, profile) = match decision.action.clone() {
         // The stylesheet itself is irrelevant; it must be refetched with every page.
@@ -290,7 +307,7 @@ async fn handle_request(
             let pow = state
                 .labyrinth
                 .wasm_pow
-                .render_challenge(&ctx.actor_id, difficulty_bits);
+                .render_challenge(&ctx, difficulty_bits, now_unix);
             (labyrinth_response(pow, &ctx, &state, 0), None)
         }
         DefenseAction::RouteToLabyrinth {
@@ -315,25 +332,46 @@ async fn handle_request(
         DefenseMode::SoftFriction => EventSeverity::Medium,
         DefenseMode::CognitiveLabyrinth => EventSeverity::High,
     };
-    state
-        .telemetry
-        .emit_ttp(TtpEvent {
-            timestamp: Utc::now(),
-            severity,
-            actor_key: ctx.actor_id.canonical_key(),
-            client_ip: ctx.client_ip.to_string(),
-            ja4h,
-            method: ctx.method.clone(),
-            path: ctx.path.clone(),
-            mode: decision.mode,
-            score: decision.score,
-            signals: decision.signals,
-            action: decision.action,
-            profile,
-        })
-        .await;
+    state.telemetry.emit_ttp(TtpEvent {
+        timestamp: Utc::now(),
+        severity,
+        actor_key: ctx.actor_id.canonical_key(),
+        client_ip: ctx.client_ip.to_string(),
+        ja4h,
+        user_agent: ctx.user_agent.clone(),
+        method: ctx.method.clone(),
+        path: ctx.path.clone(),
+        mode: decision.mode,
+        score: decision.score,
+        signals: decision.signals,
+        action: decision.action,
+        profile,
+    });
 
     Ok(response)
+}
+
+/// Exchange a solved Proof-of-Work challenge for the clearance cookie.
+async fn redeem_clearance(
+    req: Request<ProxyBody>,
+    ctx: &RequestContext,
+    state: &AppState,
+    secure: bool,
+    now_unix: u64,
+) -> Response<ProxyBody> {
+    let body = Limited::new(req.into_body(), MAX_SOLUTION).collect();
+    let solution = match timeout(BODY_READ_TIMEOUT, body).await {
+        Ok(Ok(body)) => body.to_bytes(),
+        _ => Bytes::new(),
+    };
+    let cookie = std::str::from_utf8(&solution).ok().and_then(|solution| {
+        let pow = &state.labyrinth.wasm_pow;
+        pow.redeem(&ctx.actor_id, solution, now_unix, secure)
+    });
+    let mut headers = vec![("cache-control".to_string(), "no-store".to_string())];
+    let status = if cookie.is_some() { 204 } else { 400 };
+    headers.extend(cookie.map(|cookie| ("set-cookie".to_string(), cookie)));
+    build_bytes_response(status, headers, Vec::new())
 }
 
 /// Turn a synthetic response into a paced HTTP response that resembles the backend.

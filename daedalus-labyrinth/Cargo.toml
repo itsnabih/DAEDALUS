@@ -17,7 +17,9 @@ moka.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+wasmi = "2.0.6"

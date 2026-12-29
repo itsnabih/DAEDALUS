@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use daedalus_core::crypto::CryptoContext;
 use daedalus_core::error::Result;
+use daedalus_core::honey::HoneyForge;
 use daedalus_core::traits::LabyrinthGenerator;
 use daedalus_core::types::{ActorId, LabyrinthProfile, LabyrinthResponse, RequestContext};
 use rand::seq::SliceRandom;
@@ -10,8 +11,6 @@ use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde_json::json;
-
-use crate::tokens;
 
 struct Stack {
     headers: &'static [(&'static str, &'static str)],
@@ -70,11 +69,15 @@ const STACKS: &[Stack] = &[
 /// and CVE bait signatures to exhaust scanners such as `nuclei`.
 pub struct TechStackChimeraGenerator {
     crypto: Arc<CryptoContext>,
+    honey: Arc<HoneyForge>,
 }
 
 impl TechStackChimeraGenerator {
-    pub fn new(crypto: Arc<CryptoContext>) -> Self {
-        Self { crypto }
+    pub fn new(honey: Arc<HoneyForge>) -> Self {
+        Self {
+            crypto: Arc::clone(honey.crypto()),
+            honey,
+        }
     }
 
     /// Files and consoles that only scanners ask for.
@@ -88,19 +91,24 @@ impl TechStackChimeraGenerator {
 
     /// Content type and body of a leaked-looking file, if `path` names one.
     fn bait(&self, path: &str, actor: &ActorId) -> Option<(&'static str, String)> {
-        let crypto = &self.crypto;
         let path = path.to_ascii_lowercase();
         let aws = || {
-            let id = tokens::aws_access_key(crypto, actor);
-            (id, tokens::aws_secret_key(crypto, actor))
+            let id = self.honey.aws_access_key(actor);
+            (id, self.honey.aws_secret_key(actor))
         };
         Some(if path.ends_with("/.env") {
             let (id, secret) = aws();
-            let body = format!(
+            let mut body = format!(
                 "APP_ENV=production\nAPP_DEBUG=true\nDB_HOST=10.20.4.17\nDB_USERNAME=app\n\
                  AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={secret}\nSTRIPE_SECRET={}\n",
-                tokens::stripe_key(crypto, actor)
+                self.honey.stripe_key(actor)
             );
+            if let Some(url) = self.honey.webhook_url(actor) {
+                body.push_str(&format!("AUDIT_WEBHOOK_URL={url}\n"));
+            }
+            if let Some(host) = self.honey.dns_host(actor) {
+                body.push_str(&format!("REDIS_HOST={host}\n"));
+            }
             ("text/plain", body)
         } else if path.contains("/.aws/") {
             let (id, secret) = aws();

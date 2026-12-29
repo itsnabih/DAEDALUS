@@ -12,6 +12,7 @@ members = [
 # succeed without `bpf-linker` or a nightly `bpfel-unknown-none` toolchain.
 exclude = [
     "daedalus-ebpf",
+    "daedalus-pow-wasm",
 ]
 
 [workspace.package]
@@ -72,3 +73,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Optional eBPF user-space loader (enabled via feature flag on Linux)
 aya = "0.13"
+
+# The wasm interpreter used by the PoW tests is painfully slow without optimizations.
+[profile.dev.package.wasmi]
+opt-level = 3
