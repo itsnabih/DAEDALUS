@@ -3,12 +3,14 @@
 
 pub mod bypass;
 pub mod ebpf_bridge;
+pub mod exemptions;
 pub mod fingerprint;
 pub mod html_injector;
 pub mod ingress;
 pub mod metrics;
 pub mod mimicry;
 pub mod proxy_protocol;
+pub mod report;
 pub mod response_tap;
 pub mod tls;
 pub mod upstream;
@@ -60,6 +62,7 @@ impl AppState {
         let telemetry: Arc<dyn TelemetrySink> = Arc::new(MeteredSink {
             inner: Arc::new(AsyncJsonlLogger::spawn(&config.telemetry)),
             metrics: Arc::clone(&metrics),
+            normal_sample_rate: config.telemetry.normal_sample_rate,
             registry,
         });
         let honey = Arc::new(HoneyForge::new(

@@ -9,9 +9,11 @@ secret_key_env = "DAEDALUS_HMAC_SECRET"
 # TCP load balancers that send the PROXY protocol (v1 or v2). List only their addresses:
 # whoever is listed here can claim any client address.
 # trusted_proxies = ["10.0.0.0/24"]
-# true: score and log as usual, but forward every request. Recommended for the first weeks:
-# look for legitimate visitors among the events whose action is not ForwardToUpstream.
-monitor_only = false
+# "monitor": score and log, but forward every request. Start with this and look for
+#            legitimate visitors in the output of `daedalus report`.
+# "challenge": suspicious actors must solve a Proof-of-Work, nobody enters the labyrinth.
+# "full": everything.
+enforcement = "full"
 
 [limits]
 max_tracked_actors = 100_000
@@ -26,6 +28,17 @@ decay_lambda = 0.0015
 threshold_shadow = 0.30
 threshold_friction = 0.55
 threshold_labyrinth = 0.75
+
+# Contribution of each signal, 0 to 1. 0 switches a signal off.
+[scoring.weights]
+ja4_mismatch = 0.25
+cadence = 0.30
+rmc = 0.35
+bola = 0.55
+fuzzer = 0.45
+headless = 0.30
+dom_trap = 0.85  # any hit lifts the score to at least 0.85
+spoof_bot = 0.90 # likewise
 
 [labyrinth]
 enable_anti_calibration = true
@@ -43,6 +56,14 @@ allowed_suffixes = [".googlebot.com", ".search.msn.com", ".applebot.apple.com"]
 [telemetry]
 jsonl_path = "/var/log/daedalus/ttp_events.jsonl"
 otlp_endpoint = "" # Optional OTLP/HTTP collector: "http://127.0.0.1:4318"
+max_file_mb = 100      # rotate the log at this size; 0 = never
+max_files = 10         # rotated files to keep, the oldest is overwritten
+normal_sample_rate = 1 # log inconspicuous requests of one in N actors only
+
+# Optional: forward without judging, for clients that cannot send the bypass header.
+[exemptions]
+# ips = ["192.0.2.10", "198.51.100.0/24"] # e.g. uptime monitors
+# paths = ["/webhooks/payment"]           # and everything below; anyone can reach these
 
 # Optional: Prometheus metrics at /metrics. No authentication: never expose this address.
 [metrics]

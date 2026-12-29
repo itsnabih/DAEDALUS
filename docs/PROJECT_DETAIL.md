@@ -202,6 +202,8 @@ Kapabilitas yang dibutuhkan: `CAP_BPF`, `CAP_NET_ADMIN`, dan `CAP_PERFMON` (veri
 
 TLS aktif bila `tls_cert_path` dan `tls_key_path` diisi keduanya; mengisi salah satu adalah error konfigurasi. ALPN menawarkan `h2` dan `http/1.1`. JA4 mengikuti spesifikasi FoxIO, contoh `t13d1516h2_<cipher>_<ekstensi>`: nilai GREASE dibuang, ClientHello yang terpecah menjadi beberapa record disusun ulang, dan buffer dibatasi 64 KiB. ClientHello yang rusak menghasilkan JA4 kosong dan ditolak oleh rustls.
 
+Kedua berkas diperiksa setiap menit, dan sertifikat baru dipakai untuk koneksi berikutnya tanpa restart. Bila sertifikat dan kunci belum cocok, yang lama tetap dipakai dan ada peringatan di log. Di container, mount **direktorinya**, bukan berkasnya: mount berkas tunggal tetap menunjuk ke isi lama setelah berkas diganti. User `daedalus` harus boleh membaca berkas yang baru.
+
 ### 7.2 Penerusan ke backend
 
 - Backend harus `http://`. Prefix path diperbolehkan.
@@ -332,21 +334,45 @@ Suburutan, bukan deret berurutan, dipakai karena worker paralel mengacak urutan 
 
 Ekstraksi ID dan kata memakai pemindai JSON inkremental yang menerima potongan di posisi mana pun, menyimpan hanya kunci dan nilai saat ini (maksimal 512 byte), dan menoleransi JSON rusak.
 
-### 8.3 Mode pantau
+### 8.3 Tingkat penindakan
 
-Dengan `server.monitor_only = true`, semua request dinilai dan dicatat seperti biasa, tetapi selalu diteruskan ke backend. Gunakan mode ini pada minggu-minggu pertama untuk mencari salah tuduh sebelum penindakan dinyalakan.
+`server.enforcement` menentukan apa yang dilakukan terhadap aktor mencurigakan. Penilaian dan log sama di semua tingkat.
 
-- Log memuat tindakan yang seharusnya diambil, dengan `"enforced": false`.
-- Batas SYN di kernel ikut dinonaktifkan.
-- Tripwire (beacon CSS dan honey-link) tetap disisipkan ke HTML, `robots.txt` tetap ditambah, dan URL beacon tetap dijawab proxy. Tanpa itu, sinyal `f_headless` dan `f_dom_trap` tidak terukur.
-- Angkanya tidak persis sama dengan mode penindakan: scanner yang tidak dihentikan terus mengumpulkan skor, dan pengunjung tidak bisa menurunkannya lewat proof-of-work.
+| Tingkat | Skor zona PoW | Skor zona labirin | Batas SYN di kernel |
+| --- | --- | --- | --- |
+| `monitor` | Diteruskan | Diteruskan | Nonaktif |
+| `challenge` | Proof-of-Work | Proof-of-Work | Aktif |
+| `full` (bawaan) | Proof-of-Work | Labirin | Aktif |
 
-Contoh mencari aktor yang akan terkena tindakan:
+Urutan yang disarankan: `monitor` sampai laporan bersih dari salah tuduh, lalu `challenge`, lalu `full`. Pada `challenge`, pengunjung yang salah dinilai cukup menunggu browser menyelesaikan proof-of-work; klien tanpa JavaScript tetap tertahan.
+
+- Tripwire (beacon CSS dan honey-link) tetap disisipkan ke HTML, `robots.txt` tetap ditambah, dan URL beacon tetap dijawab proxy pada semua tingkat. Tanpa itu, sinyal `f_headless` dan `f_dom_trap` tidak terukur.
+- Angka pada `monitor` tidak persis sama dengan `full`: scanner yang tidak dihentikan terus mengumpulkan skor.
+
+### 8.4 Laporan dan simulasi
 
 ```bash
-jq -r 'select(.daedalus.enforced == false and .daedalus.action.ForwardToUpstream == null)
-  | [.daedalus.actor, .user_agent.original, .url.path] | @tsv' ttp_events.jsonl | sort | uniq -c | sort -rn | head
+daedalus report                       # log dari konfigurasi, termasuk berkas yang sudah dirotasi
+daedalus report --top 50 salinan.jsonl
+daedalus report --actor '192.0.2.0/24|t13d…|…|-'   # semua request satu aktor
 ```
+
+Laporan membaca konfigurasi dari `DAEDALUS_CONFIG` dan tidak membutuhkan rahasia. Isinya:
+
+- **Actors to act on:** jumlah aktor yang mencapai zona PoW atau labirin menurut log, lalu hasil simulasi dengan konfigurasi saat ini dan dengan ambang yang digeser ±0,05 dan ±0,10. Untuk mencoba bobot lain, ubah konfigurasi (atau salinannya) lalu jalankan laporan lagi; proxy tidak perlu dijalankan ulang.
+- **Signals:** sinyal mana yang paling sering muncul, dan pada berapa aktor.
+- **Review:** aktor yang kena tindakan, diurutkan dari yang paling banyak request sebelum tindakan pertama. Aktor yang lama berperilaku wajar paling mungkin salah tuduh.
+
+Simulasi memakai sinyal yang tercatat, jadi tidak menangkap perubahan di mesin deteksi. Log dari versi sebelum fitur ini dilewati, karena belum memuat status respons.
+
+### 8.5 Pengecualian
+
+`[exemptions]` meneruskan request tanpa penilaian, tripwire, atau log, untuk klien yang tidak bisa mengirim header bypass, misalnya webhook dan pemantau.
+
+- `ips`: alamat atau CIDR klien.
+- `paths`: path beserta semua di bawahnya (`/hook` mencakup `/hook/1`, bukan `/hook-admin`). Path yang memuat `..`, `//`, `%`, `;`, atau `\` tidak pernah dikecualikan, supaya `/hook/../admin` tidak lolos.
+
+Siapa pun bisa mengakses path yang dikecualikan, jadi pilih sesempit mungkin dan pastikan backend memverifikasi pengirimnya. Jumlahnya terlihat di `daedalus_exempt_requests_total`.
 
 ## 9. Plane 4: labirin dan kontramedis
 
@@ -443,7 +469,7 @@ Satu dokumen JSON per baris, mengikuti Elastic Common Schema 8.11:
   "event": {"kind": "alert", "category": ["intrusion_detection"], "action": "http-request", "severity": 17},
   "log": {"level": "high"},
   "source": {"ip": "192.0.2.10"},
-  "http": {"request": {"method": "GET"}},
+  "http": {"request": {"method": "GET"}, "response": {"status_code": 200}},
   "url": {"path": "/admin"},
   "user_agent": {"original": "…"},
   "daedalus": {
@@ -454,7 +480,7 @@ Satu dokumen JSON per baris, mengikuti Elastic Common Schema 8.11:
     "score": 0.85,
     "signals": {"f_dom_trap": 1.0, "…": 0.0},
     "action": {"RouteToLabyrinth": {"profile": "InfiniteHtmlCrawler", "trickle_ms": 450}},
-    "enforced": true,
+    "sample_rate": 1,
     "profile": "InfiniteHtmlCrawler"
   }
 }
@@ -466,11 +492,13 @@ Satu dokumen JSON per baris, mengikuti Elastic Common Schema 8.11:
 | `honey-token-issued` | Token pertama kali diberikan ke aktor | 10 Low |
 | `honey-token-used` | Token muncul di canary catcher | 21 Critical |
 
-`action` adalah tindakan yang dipilih. Bila `enforced` bernilai `false`, tindakan itu hanya dicatat karena [mode pantau](#83-mode-pantau) aktif.
+`mode` adalah penilaian, sedangkan `action` adalah yang benar-benar dilakukan. Keduanya berbeda bila [tingkat penindakan](#83-tingkat-penindakan) di bawah `full`, atau bila pengunjung sudah menyelesaikan proof-of-work.
+
+Dengan `normal_sample_rate = N`, request wajar hanya dicatat untuk satu dari N aktor dan diberi `sample_rate: N`; request yang memicu sinyal atau berasal dari aktor dengan skor di atas `TransparentPass` selalu dicatat. Pemilihannya per aktor, sehingga kunjungan yang tercatat tetap utuh.
 
 `options_hash` ditulis sebagai teks karena banyak pembaca JSON membulatkan angka 64-bit. Query string tidak dicatat.
 
-Event masuk antrean 8.192; bila penuh, event dibuang dan jumlahnya dilaporkan, sehingga disk yang lambat tidak menahan request. Penulisan per kelompok maksimal 256 event. Bila berkas tidak bisa dibuka, event ditulis ke log proses. Berkas **tidak dirotasi** oleh DAEDALUS.
+Event masuk antrean 8.192; bila penuh, event dibuang dan jumlahnya dilaporkan, sehingga disk yang lambat tidak menahan request. Penulisan per kelompok maksimal 256 event. Bila berkas tidak bisa dibuka, event ditulis ke log proses. Berkas dirotasi saat mencapai `max_file_mb` menjadi `ttp_events.jsonl.1`, `.2`, dan seterusnya sampai `max_files`; yang tertua ditimpa. Satu event berukuran sekitar 850 byte: pada 100 request per detik, itu sekitar 7 GB per hari tanpa sampling.
 
 ### 10.4 OpenTelemetry
 
@@ -482,8 +510,9 @@ Bila `metrics.listen_addr` diisi (contoh `127.0.0.1:9100`), `GET /metrics` menya
 
 | Metrik | Isi |
 | --- | --- |
-| `daedalus_monitor_only` | 1 bila mode pantau aktif |
-| `daedalus_requests_total{mode,action}` | Request yang dinilai, menurut mode dan tindakan yang dipilih |
+| `daedalus_enforcement{level}` | 1 untuk tingkat penindakan yang aktif |
+| `daedalus_requests_total{mode,action}` | Request yang dinilai, menurut mode dan tindakan yang dilakukan |
+| `daedalus_exempt_requests_total` | Request yang diteruskan karena `[exemptions]` |
 | `daedalus_signals_total{signal}` | Request yang memicu tiap sinyal |
 | `daedalus_actors{mode}` | Aktor terlacak menurut mode saat ini |
 | `daedalus_pow_solutions_total{result}` | Jawaban proof-of-work: `solved` atau `rejected` |
@@ -546,6 +575,8 @@ Nama yang tersimpan di browser: cookie `_cv` (`HttpOnly`, `SameSite=Lax`, `Secur
 
 Berkas `.env` di direktori kerja dimuat otomatis; variabel yang sudah ada di lingkungan lebih diutamakan. Contoh lengkap: [`config/daedalus.example.toml`](../config/daedalus.example.toml).
 
+Kunci yang tidak dikenal dan nilai yang tidak masuk akal ditolak saat start, supaya salah ketik tidak diam-diam mengubah perlindungan.
+
 | Kunci | Bawaan | Arti |
 | --- | --- | --- |
 | **`[server]`** | | |
@@ -553,9 +584,9 @@ Berkas `.env` di direktori kerja dimuat otomatis; variabel yang sudah ada di lin
 | `upstream_addr` | `http://127.0.0.1:8080` | Backend, hanya `http://`. |
 | `canary_listen_addr` | `0.0.0.0:9090` | Canary HTTP. |
 | `secret_key_env` | `DAEDALUS_HMAC_SECRET` | Nama variabel rahasia. |
-| `tls_cert_path`, `tls_key_path` | kosong | PEM. Keduanya atau tidak sama sekali. |
+| `tls_cert_path`, `tls_key_path` | kosong | PEM. Keduanya atau tidak sama sekali. Perubahan dipakai dalam 1 menit tanpa restart. |
 | `trusted_proxies` | `[]` | Alamat atau CIDR load balancer yang mengirim PROXY protocol. |
-| `monitor_only` | `false` | Hanya menilai dan mencatat; semua request diteruskan. |
+| `enforcement` | `full` | `monitor`, `challenge`, atau `full`. |
 | **`[limits]`** | | |
 | `max_tracked_actors` | 100.000 | Kapasitas setiap cache per aktor. |
 | `actor_ttl_secs` | 900 | Aktor dilupakan setelah idle selama ini. |
@@ -568,6 +599,7 @@ Berkas `.env` di direktori kerja dimuat otomatis; variabel yang sudah ada di lin
 | `threshold_shadow` | 0,30 | Batas atas `TransparentPass`. |
 | `threshold_friction` | 0,55 | Batas atas `ShadowObservation`. |
 | `threshold_labyrinth` | 0,75 | Batas atas `SoftFriction`. |
+| `[scoring.weights]` | lihat 8.1 | Bobot tiap sinyal, 0 sampai 1. Nilai 0 mematikan sinyal. |
 | **`[labyrinth]`** | | |
 | `enable_anti_calibration`, `enable_tech_chimera`, `enable_html_markov_stream`, `enable_headless_gzip_drain` | `true` | Sakelar generator. |
 | `default_trickle_chunk_bytes` | 48 | Ukuran potongan rata-rata. |
@@ -579,6 +611,10 @@ Berkas `.env` di direktori kerja dimuat otomatis; variabel yang sudah ada di lin
 | **`[telemetry]`** | | |
 | `jsonl_path` | `/var/log/daedalus/ttp_events.jsonl` | Berkas log. |
 | `otlp_endpoint` | kosong | URL dasar kolektor. |
+| `max_file_mb`, `max_files` | 100, 10 | Ukuran rotasi (0 = tidak pernah) dan jumlah berkas lama yang disimpan. |
+| `normal_sample_rate` | 1 | Catat request wajar dari satu dari N aktor. |
+| **`[exemptions]`** (opsional) | | |
+| `ips`, `paths` | `[]` | Diteruskan tanpa penilaian. |
 | **`[metrics]`** (opsional) | | |
 | `listen_addr` | kosong | Alamat internal untuk `/metrics`; kosong berarti nonaktif. |
 | **`[canary]`** (opsional) | | |
@@ -645,7 +681,8 @@ Uji XDP wajib dijalankan setelah mengubah program BPF: kompilasi yang berhasil t
 
 ### 14.5 Daftar periksa produksi
 
-- [ ] Mulai dengan `monitor_only = true`; nyalakan penindakan setelah log bersih dari salah tuduh.
+- [ ] Mulai dengan `enforcement = "monitor"`; naikkan ke `challenge` lalu `full` setelah `daedalus report` bersih dari salah tuduh.
+- [ ] Webhook dan pemantau pihak ketiga terdaftar di `[exemptions]`.
 - [ ] Rahasia acak, tidak dipakai di lingkungan lain.
 - [ ] `metrics.listen_addr` hanya bisa dicapai dari jaringan internal.
 - [ ] Klien terhubung langsung ke DAEDALUS, atau lewat load balancer TCP dengan PROXY protocol yang terdaftar di `trusted_proxies`.
@@ -653,7 +690,7 @@ Uji XDP wajib dijalankan setelah mengubah program BPF: kompilasi yang berhasil t
 - [ ] TLS diaktifkan; tanpa itu JA4 tidak tersedia.
 - [ ] Backend sudah hidup sebelum DAEDALUS dijalankan, agar kalibrasi mimicry berhasil.
 - [ ] Batas file descriptor minimal dua kali jumlah koneksi yang diharapkan.
-- [ ] Rotasi log disiapkan dengan metode salin-lalu-kosongkan (`copytruncate`), karena proxy tidak membuka ulang berkasnya. Berkas `registry_path` tidak ikut dirotasi.
+- [ ] `max_file_mb` × (`max_files` + 1) muat di disk. Rotasi eksternal tidak diperlukan; bila tetap dipakai, gunakan `copytruncate` dan jangan sertakan berkas `registry_path`.
 - [ ] `robots.txt` diperiksa lewat proxy.
 - [ ] Pemindai internal dan pemantau memakai header bypass.
 
@@ -685,7 +722,7 @@ Uji XDP wajib dijalankan setelah mengubah program BPF: kompilasi yang berhasil t
 
 Uji beban menjalankan binary sesungguhnya dengan 4.200 pengunjung, masing-masing dari `/24` sendiri. Setiap pengunjung membuka koneksi baru, memuat halaman, beacon, dan 8 aset, lalu berhenti 2–6 detik. Bersamaan dengan itu 50 scanner mengirim path yang tidak ada. Uji ini gagal bila ada satu saja request pengunjung yang gagal atau dialihkan. `STRESS_SECS=300` memperpanjangnya untuk mencari kebocoran memori.
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) menjalankan format, clippy, dan `cargo test` di Windows dan Linux, serta `test-xdp.sh` di Linux, untuk setiap push ke `main` dan pull request. Uji latensi dan beban tetap manual, karena hasilnya tidak stabil di runner bersama.
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) menjalankan format, clippy, dan `cargo test` di Windows dan Linux, `test-xdp.sh` di Linux, pemasangan lengkap lewat `docker-compose.yml`, dan `cargo audit`, untuk setiap push ke `main`, pull request, dan sekali seminggu. Uji latensi dan beban tetap manual, karena hasilnya tidak stabil di runner bersama.
 
 ### 16.2 Hasil
 
@@ -693,7 +730,7 @@ Diukur 29 Desember 2026 di satu laptop (8 CPU logis, 16 GB) dengan WSL2, kernel 
 
 | Uji | Target | Hasil |
 | --- | --- | --- |
-| Unit dan end-to-end | Semua lolos | 88 di Windows, 89 di Linux |
+| Unit dan end-to-end | Semua lolos | 97 di Windows, 98 di Linux |
 | Laju pengunjung (240 detik) | ≥ 10.000 req/detik | 10.476 req/detik |
 | Request pengunjung gagal atau salah tuduh | 0 | 0 |
 | Latensi halaman saat beban, p50 / p99 | – | 0,9 ms / 3,7 ms |
@@ -777,10 +814,12 @@ Aturan yang dijaga di kode ini:
 | `[ebpf] needs Linux and a build with --features ebpf` | Binary dibangun tanpa fitur `ebpf`. |
 | `unable to open telemetry JSONL file` | Direktori log tidak dapat ditulis. Event dialihkan ke log proses. |
 | `honey-tokens will be forgotten on restart` | Berkas `registry_path` atau direktorinya tidak dapat ditulis. |
-| Tidak ada request yang ditindak | `monitor_only = true` (ada peringatan saat start). |
+| Tidak ada request yang ditindak | `enforcement = "monitor"` (ada peringatan saat start). |
+| Berhenti saat start: `unknown field` | Kunci salah ketik atau sudah dihapus. `monitor_only` diganti `enforcement`. |
+| `new TLS certificate unusable` | Sertifikat dan kunci tidak cocok atau tidak terbaca. Yang lama masih dipakai. |
 | `telemetry overloaded; events dropped` | Disk terlalu lambat untuk laju event. |
 | Semua pengunjung mendapat tantangan | Hampir pasti ada proxy lain di depan DAEDALUS yang tidak mengirim PROXY protocol. |
 | `no client address` | Load balancer di `trusted_proxies` tidak mengirim header PROXY, atau ada klien biasa di rentang itu. |
 | Semua request lewat load balancer gagal dengan 400 atau error TLS | Load balancer mengirim header PROXY tetapi belum terdaftar di `trusted_proxies`. |
-| Pemantau internal masuk labirin | Beri header bypass. |
+| Pemantau internal atau webhook masuk labirin | Beri header bypass, atau daftarkan di `[exemptions]`. |
 | Uji beban macet di WSL | Jaringan mirrored mencegat `bind`. Gunakan `deploy/stress-no-bind.sh`. |

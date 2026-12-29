@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use daedalus_core::config::DaedalusConfig;
+use daedalus_core::config::{DaedalusConfig, Enforcement};
 use daedalus_core::crypto::CryptoContext;
 use daedalus_proxy::ingress::IngressServer;
-use daedalus_proxy::{metrics, AppState};
+use daedalus_proxy::{metrics, report, AppState};
 use daedalus_telemetry::CanaryCatcherServer;
 use tracing_subscriber::EnvFilter;
 
@@ -19,16 +19,20 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        None => {}
+        Some("report") => return report::run(&load_config()?, args),
+        Some(other) => anyhow::bail!("unknown command `{other}`; expected `report` or nothing"),
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let config_path = std::env::var("DAEDALUS_CONFIG")
-        .unwrap_or_else(|_| "config/daedalus.example.toml".to_string());
-    let config = DaedalusConfig::from_file(&config_path)
-        .with_context(|| format!("loading config from {}", config_path))?;
+    let config = load_config()?;
     let crypto = CryptoContext::from_env(&config.server.secret_key_env)
         .context("initializing HMAC crypto context")?;
 
@@ -55,8 +59,11 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    if state.config.server.monitor_only {
-        tracing::warn!("monitor-only mode: attacks are logged, not stopped");
+    match state.config.server.enforcement {
+        Enforcement::Monitor => {
+            tracing::warn!("enforcement is \"monitor\": attacks are logged, not stopped");
+        }
+        level => tracing::info!(level = level.name(), "enforcement active"),
     }
 
     ingress
@@ -80,4 +87,10 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+}
+
+fn load_config() -> anyhow::Result<DaedalusConfig> {
+    let path = std::env::var("DAEDALUS_CONFIG")
+        .unwrap_or_else(|_| "config/daedalus.example.toml".to_string());
+    DaedalusConfig::from_file(&path).with_context(|| format!("loading config from {path}"))
 }

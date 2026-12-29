@@ -27,9 +27,14 @@ pub struct TtpEvent {
     pub mode: DefenseMode,
     pub score: f64,
     pub signals: SignalVector,
+    /// What was done. Milder than `mode` suggests below full enforcement and for visitors who
+    /// solved the challenge.
     pub action: DefenseAction,
-    /// False if monitor-only mode forwarded the request instead of taking `action`.
-    pub enforced: bool,
+    /// Status code sent to the client.
+    pub status: u16,
+    /// The event stands for so many like it.
+    pub sample_rate: u32,
+    /// Labyrinth chosen for the actor, entered or not.
     pub profile: Option<LabyrinthProfile>,
 }
 

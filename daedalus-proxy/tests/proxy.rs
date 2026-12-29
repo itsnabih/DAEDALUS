@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use daedalus_core::config::DaedalusConfig;
+use daedalus_core::config::{DaedalusConfig, Enforcement};
 use daedalus_core::crypto::CryptoContext;
 use daedalus_proxy::ingress::IngressServer;
+use daedalus_proxy::report::Report;
 use daedalus_proxy::{metrics, AppState};
 use daedalus_telemetry::CanaryCatcherServer;
 use flate2::read::GzDecoder;
@@ -546,6 +547,28 @@ impl Proxy {
     }
 }
 
+/// Solve the challenge on `page` like a browser and return the clearance cookie.
+async fn solve(proxy: &Proxy, page: &str) -> String {
+    let start = page.split("c=\"").nth(1).unwrap();
+    let challenge = start.split('"').next().unwrap();
+    let bits: u32 = challenge.split('.').nth(1).unwrap().parse().unwrap();
+    let solution = (0u32..)
+        .map(|nonce| format!("{challenge}:{nonce:08x}"))
+        .find(|s| {
+            let digest = Sha256::digest(s.as_bytes());
+            u32::from_be_bytes(digest[..4].try_into().unwrap()).leading_zeros() >= bits
+        })
+        .unwrap();
+    let req = Request::post(format!("http://{}/_b/clear", proxy.addr))
+        .header("accept", "*/*")
+        .body(Full::from(solution))
+        .unwrap();
+    let cleared = client(false).request(req).await.unwrap();
+    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
+    let cookie = cleared.headers()["set-cookie"].to_str().unwrap();
+    cookie.split(';').next().unwrap().to_string()
+}
+
 #[tokio::test]
 async fn solving_the_challenge_restores_access() {
     // Thresholds below zero put every fresh actor into SoftFriction.
@@ -567,35 +590,16 @@ async fn solving_the_challenge_restores_access() {
     let page = get("text/html", String::new()).await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     let html = text(page).await;
-    let challenge = html
-        .split("c=\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
-    let bits: u32 = challenge.split('.').nth(1).unwrap().parse().unwrap();
-
-    let submit = |solution: String| {
+    let submit = |solution: &'static str| {
         let req = Request::post(format!("http://{}/_b/clear", proxy.addr))
             .header("accept", "*/*")
             .body(Full::from(solution))
             .unwrap();
         client(false).request(req)
     };
-    let wrong = submit("1.0.00:00000000".to_string()).await.unwrap();
+    let wrong = submit("1.0.00:00000000").await.unwrap();
     assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
-    let solution = (0u32..)
-        .map(|nonce| format!("{challenge}:{nonce:08x}"))
-        .find(|s| {
-            let digest = Sha256::digest(s.as_bytes());
-            u32::from_be_bytes(digest[..4].try_into().unwrap()).leading_zeros() >= bits
-        })
-        .unwrap();
-    let cleared = submit(solution).await.unwrap();
-    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
-    let cookie = cleared.headers()["set-cookie"].to_str().unwrap();
-    let pair = cookie.split(';').next().unwrap().to_string();
+    let pair = solve(&proxy, &html).await;
     let resp = get("*/*", pair).await.unwrap();
     assert!(resp.headers().contains_key("x-backend"));
 }
@@ -798,9 +802,9 @@ async fn untrusted_peers_cannot_forge_their_address() {
 }
 
 #[tokio::test]
-async fn monitor_only_mode_judges_but_never_interferes() {
+async fn monitoring_judges_but_never_interferes() {
     let proxy = start_custom_proxy(start_upstream().await, None, |config| {
-        config.server.monitor_only = true;
+        config.server.enforcement = Enforcement::Monitor;
     })
     .await;
     let html = text(proxy.get("/shop").await).await;
@@ -819,10 +823,85 @@ async fn monitor_only_mode_judges_but_never_interferes() {
     let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     let verdict = &last["daedalus"];
     assert_eq!(verdict["mode"], "CognitiveLabyrinth");
-    assert!(verdict["action"]["RouteToLabyrinth"].is_object());
-    assert_eq!(verdict["enforced"], false);
+    assert!(verdict["action"]["ForwardToUpstream"].is_object());
+    assert!(verdict["profile"].is_string());
+    assert_eq!(last["http"]["response"]["status_code"], 200);
     let page = metrics::render(&proxy.state);
-    assert!(page.contains("daedalus_monitor_only 1\n"), "{page}");
+    assert!(
+        page.contains("daedalus_enforcement{level=\"monitor\"} 1\n"),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn challenge_level_lets_solvers_out_of_the_labyrinth() {
+    let proxy = start_custom_proxy(start_upstream().await, None, |config| {
+        config.server.enforcement = Enforcement::Challenge;
+    })
+    .await;
+    let get = |path: &str, cookie: String| {
+        let req = Request::get(format!("http://{}{path}", proxy.addr))
+            .header("accept", "*/*")
+            .header("cookie", cookie)
+            .body(Full::default())
+            .unwrap();
+        client(false).request(req)
+    };
+    let html = text(get("/shop", String::new()).await.unwrap()).await;
+    let trap = get(&find_url(&html, "/_s/"), String::new()).await.unwrap();
+    let trap = text(trap).await;
+    assert!(trap.contains("WebAssembly"), "not a challenge: {trap}");
+    let resp = get("/fast", String::new()).await.unwrap();
+    assert!(!resp.headers().contains_key("x-backend"));
+    let cookie = solve(&proxy, &trap).await;
+    let resp = get("/fast", cookie).await.unwrap();
+    assert!(resp.headers().contains_key("x-backend"));
+}
+
+#[tokio::test]
+async fn exempt_traffic_is_never_judged() {
+    let proxy = start_custom_proxy(start_upstream().await, None, |config| {
+        config.exemptions.paths = vec!["/hooks/".to_string()];
+    })
+    .await;
+    let html = text(proxy.get("/shop").await).await;
+    proxy.get(&find_url(&html, "/_s/")).await;
+    assert!(!proxy.reaches_backend("/fast").await);
+    assert!(proxy.reaches_backend("/hooks/pay").await);
+    assert!(!proxy.reaches_backend("/hooks/%2e%2e/fast").await);
+
+    let monitor = start_custom_proxy(start_upstream().await, None, |config| {
+        config.exemptions.ips = vec!["127.0.0.0/8".to_string()];
+    })
+    .await;
+    let html = text(monitor.get("/shop").await).await;
+    assert!(!html.contains("/_s/"), "exempt pages stay untouched");
+    for i in 0..30 {
+        monitor.get(&format!("/missing{i}")).await;
+    }
+    assert!(monitor.reaches_backend("/fast").await);
+}
+
+#[tokio::test]
+async fn sampling_keeps_everything_suspicious() {
+    let proxy = start_custom_proxy(start_upstream().await, None, |config| {
+        config.telemetry.normal_sample_rate = u32::MAX;
+    })
+    .await;
+    let html = text(proxy.get("/shop").await).await;
+    proxy.get(&find_url(&html, "/_s/")).await;
+    proxy.state.telemetry.flush().await;
+    let log = std::fs::read(&proxy.state.config.telemetry.jsonl_path).unwrap();
+    let mut report = Report::new(&proxy.state.config);
+    for line in log.split(|b| *b == b'\n') {
+        report.add_line(line);
+    }
+    let report = report.render(5);
+    assert!(
+        report.contains("1 log entries for about 1 requests"),
+        "{report}"
+    );
+    assert!(report.contains("signals     dom_trap 1"), "{report}");
 }
 
 #[tokio::test]
@@ -839,7 +918,7 @@ async fn metrics_reflect_traffic() {
     assert_eq!(get("/").await.unwrap().status(), 404);
     let page = text(get("/metrics").await.unwrap()).await;
     for line in [
-        "daedalus_monitor_only 0",
+        "daedalus_enforcement{level=\"full\"} 1",
         "daedalus_requests_total{mode=\"transparent\",action=\"forward\"} 1",
         "daedalus_requests_total{mode=\"labyrinth\",action=\"labyrinth\"} 2",
         "daedalus_signals_total{signal=\"dom_trap\"} 1",

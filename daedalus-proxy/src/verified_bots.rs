@@ -6,8 +6,11 @@ use async_trait::async_trait;
 use daedalus_core::config::VerifiedBotsConfig;
 use daedalus_core::traits::BotVerifier;
 use daedalus_core::types::BotVerificationStatus;
-use hickory_resolver::error::{ResolveError, ResolveErrorKind};
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::config::LookupIpStrategy;
+use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::op::ResponseCode;
+use hickory_resolver::proto::rr::RData;
+use hickory_resolver::TokioResolver;
 use ip_network::IpNetwork;
 use ip_network_table::IpNetworkTable;
 use moka::future::Cache;
@@ -39,28 +42,51 @@ struct RangeEntry {
 /// means the answer is unknown.
 #[async_trait]
 pub trait ReverseDns: Send + Sync {
-    async fn names(&self, ip: IpAddr) -> Result<Vec<String>, ResolveError>;
-    async fn addresses(&self, name: &str) -> Result<Vec<IpAddr>, ResolveError>;
+    async fn names(&self, ip: IpAddr) -> Result<Vec<String>, NetError>;
+    async fn addresses(&self, name: &str) -> Result<Vec<IpAddr>, NetError>;
 }
 
-fn empty_if_missing<T>(result: Result<Vec<T>, ResolveError>) -> Result<Vec<T>, ResolveError> {
+fn empty_if_missing<T>(result: Result<Vec<T>, NetError>) -> Result<Vec<T>, NetError> {
     match result {
-        Err(e) if matches!(e.kind(), ResolveErrorKind::NoRecordsFound { .. }) => Ok(Vec::new()),
+        Err(NetError::Dns(DnsError::NoRecordsFound(answer)))
+            if matches!(
+                answer.response_code,
+                ResponseCode::NoError | ResponseCode::NXDomain
+            ) =>
+        {
+            Ok(Vec::new())
+        }
         other => other,
     }
 }
 
 #[async_trait]
-impl ReverseDns for TokioAsyncResolver {
-    async fn names(&self, ip: IpAddr) -> Result<Vec<String>, ResolveError> {
+impl ReverseDns for TokioResolver {
+    async fn names(&self, ip: IpAddr) -> Result<Vec<String>, NetError> {
         let found = self.reverse_lookup(ip).await;
-        empty_if_missing(found.map(|l| l.iter().map(|ptr| ptr.0.to_utf8()).collect()))
+        empty_if_missing(found.map(|lookup| {
+            let names = lookup
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::PTR(name) => Some(name.0.to_utf8()),
+                    _ => None,
+                });
+            names.collect()
+        }))
     }
 
-    async fn addresses(&self, name: &str) -> Result<Vec<IpAddr>, ResolveError> {
+    async fn addresses(&self, name: &str) -> Result<Vec<IpAddr>, NetError> {
         let found = self.lookup_ip(name).await;
         empty_if_missing(found.map(|l| l.iter().collect()))
     }
+}
+
+fn system_resolver() -> Result<TokioResolver, NetError> {
+    let mut builder = TokioResolver::builder_tokio()?;
+    // A crawler using IPv6 must be found even if its name also has IPv4 addresses.
+    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+    builder.build()
 }
 
 /// Verified Crawler Fast-Pass (Plane 2):
@@ -76,7 +102,7 @@ pub struct VerifiedBotChecker {
 impl VerifiedBotChecker {
     pub fn new(config: &VerifiedBotsConfig) -> Self {
         let dns = config.enable_fcrdns.then(|| {
-            TokioAsyncResolver::tokio_from_system_conf()
+            system_resolver()
                 .inspect_err(
                     |err| tracing::warn!(error = %err, "no system DNS resolver; FCrDNS disabled"),
                 )
@@ -129,7 +155,7 @@ impl VerifiedBotChecker {
     }
 
     /// Forward-confirmed reverse DNS: a name under an allowed suffix resolving back to `ip`.
-    async fn fcrdns(&self, dns: &dyn ReverseDns, ip: IpAddr) -> Result<bool, ResolveError> {
+    async fn fcrdns(&self, dns: &dyn ReverseDns, ip: IpAddr) -> Result<bool, NetError> {
         for name in dns.names(ip).await?.into_iter().take(MAX_PTR_NAMES) {
             if self.is_allowed_suffix(&name) && dns.addresses(&name).await?.contains(&ip) {
                 return Ok(true);
@@ -186,14 +212,14 @@ mod tests {
 
     #[async_trait]
     impl ReverseDns for FakeDns {
-        async fn names(&self, _ip: IpAddr) -> Result<Vec<String>, ResolveError> {
+        async fn names(&self, _ip: IpAddr) -> Result<Vec<String>, NetError> {
             match &self.0 {
                 Some((name, _)) => Ok(vec![name.to_string()]),
-                None => Err(ResolveErrorKind::Timeout.into()),
+                None => Err(NetError::Timeout),
             }
         }
 
-        async fn addresses(&self, _name: &str) -> Result<Vec<IpAddr>, ResolveError> {
+        async fn addresses(&self, _name: &str) -> Result<Vec<IpAddr>, NetError> {
             Ok(self.0.as_ref().map(|r| r.1.clone()).unwrap_or_default())
         }
     }
@@ -225,5 +251,17 @@ mod tests {
     fn claimed_bot_ignores_case() {
         assert_eq!(VerifiedBotChecker::claimed_bot(Some(BING)), Some("Bingbot"));
         assert_eq!(VerifiedBotChecker::claimed_bot(Some("curl/8")), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs internet access"]
+    async fn system_dns_confirms_a_real_crawler() {
+        let dns = system_resolver().unwrap();
+        let ip = "66.249.66.1".parse().unwrap();
+        let names = dns.names(ip).await.unwrap();
+        assert!(names[0].contains("googlebot.com"), "{names:?}");
+        assert!(dns.addresses(&names[0]).await.unwrap().contains(&ip));
+        let missing = dns.addresses("does-not-exist.googlebot.com").await;
+        assert!(missing.unwrap().is_empty());
     }
 }

@@ -8,8 +8,6 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::{Buf, BytesMut};
-use daedalus_core::error::{DaedalusError, Result};
-use ip_network::IpNetwork;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::tls::PrefixedStream;
@@ -21,30 +19,6 @@ const V2_SIGNATURE: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
 const V2_FIXED: usize = 16;
 /// Addresses need at most 36 bytes; the rest is room for extensions such as TLS details.
 const V2_MAX_PAYLOAD: usize = 4096;
-
-/// Peers that must announce the client address of each connection.
-#[derive(Debug, Default)]
-pub struct TrustedProxies(Vec<IpNetwork>);
-
-impl TrustedProxies {
-    /// Parse CIDR ranges or single addresses.
-    pub fn parse(entries: &[String]) -> Result<Self> {
-        let parse = |entry: &String| {
-            let single = entry.parse::<IpAddr>().map(IpNetwork::from);
-            single
-                .or_else(|_| entry.parse::<IpNetwork>())
-                .map_err(|err| {
-                    DaedalusError::Config(format!("invalid trusted_proxies entry `{entry}`: {err}"))
-                })
-        };
-        entries.iter().map(parse).collect::<Result<_>>().map(Self)
-    }
-
-    pub fn contains(&self, peer: IpAddr) -> bool {
-        let peer = peer.to_canonical();
-        self.0.iter().any(|network| network.contains(peer))
-    }
-}
 
 /// Consume the header `inner` must start with. The address is `None` if the proxy speaks
 /// for itself, as in health checks.
@@ -170,6 +144,7 @@ fn parse_v2(data: &[u8]) -> Option<Header> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exemptions::AddressRanges;
 
     fn v2(command: u8, family: u8, payload: &[u8]) -> Vec<u8> {
         let mut header = V2_SIGNATURE.to_vec();
@@ -245,7 +220,7 @@ mod tests {
     #[test]
     fn trusts_only_configured_ranges() {
         let entries = ["10.0.0.0/8", "192.0.2.5", "2001:db8::/32"].map(String::from);
-        let trusted = TrustedProxies::parse(&entries).unwrap();
+        let trusted = AddressRanges::parse("k", &entries).unwrap();
         for (ip, expected) in [
             ("10.1.2.3", true),
             ("::ffff:10.1.2.3", true),
@@ -256,6 +231,6 @@ mod tests {
         ] {
             assert_eq!(trusted.contains(ip.parse().unwrap()), expected, "{ip}");
         }
-        assert!(TrustedProxies::parse(&["10.0.0.1/8".into()]).is_err());
+        assert!(AddressRanges::parse("k", &["10.0.0.1/8".into()]).is_err());
     }
 }

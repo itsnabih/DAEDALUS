@@ -1,16 +1,18 @@
 //! Operational metrics in the Prometheus text format, served on an internal address.
 
 use std::fmt::{Display, Write};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use daedalus_core::config::Enforcement;
 use daedalus_core::error::{DaedalusError, Result};
 use daedalus_core::events::{CanaryHitEvent, HoneyTokenEvent, TtpEvent};
 use daedalus_core::traits::TelemetrySink;
-use daedalus_core::types::{DefenseAction, SignalVector};
+use daedalus_core::types::{DefenseAction, DefenseMode, SignalVector};
 use daedalus_telemetry::TokenRegistry;
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -72,6 +74,8 @@ impl Histogram {
 pub struct Metrics {
     requests: [[Counter; ACTIONS.len()]; MODES.len()],
     signals: [Counter; SignalVector::NAMES.len()],
+    /// Forwarded without judgement because of `[exemptions]`.
+    pub exempt: Counter,
     tokens_issued: Counter,
     tokens_used: Counter,
     pub pow_solved: Counter,
@@ -114,13 +118,30 @@ pub struct MeteredSink {
     pub inner: Arc<dyn TelemetrySink>,
     pub metrics: Arc<Metrics>,
     pub registry: Option<TokenRegistry>,
+    pub normal_sample_rate: u32,
+}
+
+/// Whether to log this event, thinning out inconspicuous ones. Whole actors are kept or left
+/// out, so that logged visits stay complete.
+fn sample(event: &mut TtpEvent, rate: u32) -> bool {
+    let is_normal = event.mode == DefenseMode::TransparentPass
+        && event.signals.values().iter().all(|value| *value == 0.0);
+    if !is_normal {
+        return true;
+    }
+    event.sample_rate = rate;
+    let mut hasher = DefaultHasher::new();
+    event.actor_key.hash(&mut hasher);
+    hasher.finish().is_multiple_of(u64::from(rate.max(1)))
 }
 
 #[async_trait]
 impl TelemetrySink for MeteredSink {
-    fn emit_ttp(&self, event: TtpEvent) {
+    fn emit_ttp(&self, mut event: TtpEvent) {
         self.metrics.count(&event);
-        self.inner.emit_ttp(event);
+        if sample(&mut event, self.normal_sample_rate) {
+            self.inner.emit_ttp(event);
+        }
     }
 
     fn emit_canary_hit(&self, event: CanaryHitEvent) {
@@ -185,15 +206,20 @@ impl Page {
 pub fn render(state: &AppState) -> String {
     let metrics = &state.metrics;
     let mut page = Page::default();
-    page.single(
-        "daedalus_monitor_only",
-        "gauge",
-        "1 if actions are only recorded and every request is forwarded.",
-        u8::from(state.config.server.monitor_only),
-    );
+    let name = "daedalus_enforcement";
+    page.family(name, "gauge", "1 for the configured enforcement level.");
+    for level in [
+        Enforcement::Monitor,
+        Enforcement::Challenge,
+        Enforcement::Full,
+    ] {
+        let labels = format!("{{level=\"{}\"}}", level.name());
+        let active = level == state.config.server.enforcement;
+        page.sample(name, &labels, u8::from(active));
+    }
 
     let name = "daedalus_requests_total";
-    let help = "Evaluated requests by defense mode and chosen action.";
+    let help = "Judged requests by defense mode and action taken.";
     page.family(name, "counter", help);
     for (mode, actions) in MODES.iter().zip(&metrics.requests) {
         for (action, counter) in ACTIONS.iter().zip(actions) {
@@ -201,6 +227,12 @@ pub fn render(state: &AppState) -> String {
             page.sample(name, &labels, counter.get());
         }
     }
+    page.single(
+        "daedalus_exempt_requests_total",
+        "counter",
+        "Requests forwarded unjudged because of an exemption.",
+        metrics.exempt.get(),
+    );
     let name = "daedalus_signals_total";
     page.family(name, "counter", "Requests that raised a detection signal.");
     for (signal, counter) in SignalVector::NAMES.iter().zip(&metrics.signals) {

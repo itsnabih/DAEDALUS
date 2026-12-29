@@ -2,7 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -18,21 +18,72 @@ const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Upper bound on bytes buffered while waiting for a complete ClientHello.
 const MAX_CLIENT_HELLO: usize = 64 * 1024;
 
-/// Load a PEM certificate chain and key into an acceptor offering `h2` and `http/1.1`.
-pub fn load_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor> {
-    let fail = |path: &str, err: &dyn std::fmt::Display| {
-        DaedalusError::Config(format!("loading TLS material from {path}: {err}"))
+/// The server certificate, replaceable while connections are served.
+pub struct Certificate {
+    cert_path: String,
+    key_path: String,
+    active: RwLock<Active>,
+}
+
+struct Active {
+    /// Contents of both files.
+    pem: (Vec<u8>, Vec<u8>),
+    acceptor: TlsAcceptor,
+}
+
+impl Certificate {
+    /// Load a PEM certificate chain and its private key.
+    pub fn load(cert_path: &str, key_path: &str) -> Result<Self> {
+        let pem = (read(cert_path)?, read(key_path)?);
+        let acceptor = acceptor(&pem.0, &pem.1)?;
+        Ok(Self {
+            cert_path: cert_path.to_string(),
+            key_path: key_path.to_string(),
+            active: RwLock::new(Active { pem, acceptor }),
+        })
+    }
+
+    /// Use the files again if they changed. Until both fit together, for example halfway
+    /// through a renewal, the previous certificate stays in use.
+    pub fn renew(&self) -> Result<bool> {
+        let pem = (read(&self.cert_path)?, read(&self.key_path)?);
+        if self.active().pem == pem {
+            return Ok(false);
+        }
+        let acceptor = acceptor(&pem.0, &pem.1)?;
+        *self.active.write().unwrap_or_else(PoisonError::into_inner) = Active { pem, acceptor };
+        Ok(true)
+    }
+
+    pub fn acceptor(&self) -> TlsAcceptor {
+        self.active().acceptor.clone()
+    }
+
+    fn active(&self) -> RwLockReadGuard<'_, Active> {
+        self.active.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn read(path: &str) -> Result<Vec<u8>> {
+    std::fs::read(path)
+        .map_err(|err| DaedalusError::Config(format!("reading TLS material from {path}: {err}")))
+}
+
+/// An acceptor offering `h2` and `http/1.1`.
+fn acceptor(cert: &[u8], key: &[u8]) -> Result<TlsAcceptor> {
+    let fail = |what: &str, err: &dyn std::fmt::Display| {
+        DaedalusError::Config(format!("unusable TLS {what}: {err}"))
     };
-    let certs = CertificateDer::pem_file_iter(cert_path)
-        .and_then(|iter| iter.collect::<std::result::Result<Vec<_>, _>>())
-        .map_err(|err| fail(cert_path, &err))?;
-    let key = PrivateKeyDer::from_pem_file(key_path).map_err(|err| fail(key_path, &err))?;
+    let certs = CertificateDer::pem_slice_iter(cert)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| fail("certificate", &err))?;
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|err| fail("private key", &err))?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key))
-        .map_err(|err| fail(cert_path, &err))?;
+        .map_err(|err| fail("certificate", &err))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
@@ -294,6 +345,25 @@ fn alpn_code(value: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_is_renewed_once_both_files_match() {
+        let dir = std::env::temp_dir().join(format!("daedalus-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let issue = || rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let (old, new) = (issue(), issue());
+        std::fs::write(path("cert"), old.cert.pem()).unwrap();
+        std::fs::write(path("key"), old.key_pair.serialize_pem()).unwrap();
+        let certificate = Certificate::load(&path("cert"), &path("key")).unwrap();
+        assert!(!certificate.renew().unwrap());
+        std::fs::write(path("cert"), new.cert.pem()).unwrap();
+        assert!(certificate.renew().is_err(), "the key is still the old one");
+        std::fs::write(path("key"), new.key_pair.serialize_pem()).unwrap();
+        assert!(certificate.renew().unwrap());
+        assert!(!certificate.renew().unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn be(values: &[u16]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_be_bytes()).collect()

@@ -110,7 +110,7 @@ mod xdp {
     use aya::maps::{HashMap, MapData, PerCpuArray};
     use aya::programs::{Xdp, XdpFlags};
     use aya::{include_bytes_aligned, Ebpf, EbpfLoader};
-    use daedalus_core::config::DaedalusConfig;
+    use daedalus_core::config::{DaedalusConfig, Enforcement};
     use daedalus_core::traits::TcpMetaProvider;
     use daedalus_core::types::TcpMeta;
     use daedalus_ebpf_common::{mapped_v4, FlowKey, TcpMetaRaw};
@@ -132,8 +132,8 @@ mod xdp {
             // A load balancer opens the connections of all clients from a few addresses.
             let behind_proxy = !config.server.trusted_proxies.is_empty();
             let rate = match config.ebpf.syn_rate_per_ip {
-                rate if rate > 0 && config.server.monitor_only => {
-                    tracing::warn!("monitor-only mode; kernel SYN rate limit disabled");
+                rate if rate > 0 && config.server.enforcement == Enforcement::Monitor => {
+                    tracing::warn!("enforcement is \"monitor\"; kernel SYN rate limit disabled");
                     0
                 }
                 rate if rate > 0 && behind_proxy => {

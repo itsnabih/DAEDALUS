@@ -62,7 +62,7 @@ base64 = "0.22"
 # Parsing, HTML rewriting, compression & DNS/IP lookup
 lol_html = "2"
 flate2 = "1"
-hickory-resolver = "0.24"
+hickory-resolver = "0.26.2"
 ip_network = "0.4"
 ip_network_table = "0.2"
 

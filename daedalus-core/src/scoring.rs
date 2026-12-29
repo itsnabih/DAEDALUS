@@ -1,18 +1,29 @@
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::ScoringConfig;
 use crate::types::{DefenseAction, DefenseMode, LabyrinthProfile, SignalVector};
 
-/// Weights assigned to each signal in `S(t)` (Blueprint §5).
-#[derive(Debug, Clone)]
+/// Weights assigned to each signal in `S(t)` (Blueprint §5). A signal of weight 0 is ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ScoringWeights {
+    #[serde(rename = "ja4_mismatch")]
     pub w_ja4_mismatch: f64,
+    #[serde(rename = "cadence")]
     pub w_cadence: f64,
+    #[serde(rename = "rmc")]
     pub w_rmc: f64,
+    #[serde(rename = "bola")]
     pub w_bola: f64,
+    #[serde(rename = "fuzzer")]
     pub w_fuzzer: f64,
+    #[serde(rename = "headless")]
     pub w_headless: f64,
+    #[serde(rename = "dom_trap")]
     pub w_dom_trap: f64,
+    #[serde(rename = "spoof_bot")]
     pub w_spoof_bot: f64,
 }
 
@@ -32,15 +43,28 @@ impl Default for ScoringWeights {
 }
 
 impl ScoringWeights {
+    /// In the order of [`SignalVector::NAMES`].
+    pub fn values(&self) -> [f64; 8] {
+        [
+            self.w_ja4_mismatch,
+            self.w_cadence,
+            self.w_rmc,
+            self.w_bola,
+            self.w_fuzzer,
+            self.w_headless,
+            self.w_dom_trap,
+            self.w_spoof_bot,
+        ]
+    }
+
     pub fn dot(&self, signals: &SignalVector) -> f64 {
-        self.w_ja4_mismatch * signals.f_ja4_mismatch
-            + self.w_cadence * signals.f_cadence
-            + self.w_rmc * signals.f_rmc
-            + self.w_bola * signals.f_bola
-            + self.w_fuzzer * signals.f_fuzzer
-            + self.w_headless * signals.f_headless
-            + self.w_dom_trap * signals.f_dom_trap
-            + self.w_spoof_bot * signals.f_spoof_bot
+        let pairs = self.values().into_iter().zip(signals.values());
+        pairs.map(|(weight, signal)| weight * signal).sum()
+    }
+
+    /// Whether a signal is conclusive on its own.
+    fn has_hard_override(&self, signals: &SignalVector) -> bool {
+        self.w_dom_trap * signals.f_dom_trap > 0.0 || self.w_spoof_bot * signals.f_spoof_bot > 0.0
     }
 }
 
@@ -71,19 +95,11 @@ impl ThreatScoreState {
 #[derive(Debug, Clone)]
 pub struct ScoringEngine {
     pub config: ScoringConfig,
-    pub weights: ScoringWeights,
 }
 
 impl ScoringEngine {
     pub fn new(config: ScoringConfig) -> Self {
-        Self {
-            config,
-            weights: ScoringWeights::default(),
-        }
-    }
-
-    pub fn with_weights(config: ScoringConfig, weights: ScoringWeights) -> Self {
-        Self { config, weights }
+        Self { config }
     }
 
     /// Update an actor's score and return the resulting `DefenseMode`.
@@ -102,10 +118,11 @@ impl ScoringEngine {
             return state.mode;
         }
 
-        let mut next = (self.decayed_score(state, now) + self.weights.dot(signals)).clamp(0.0, 1.0);
+        let mut next =
+            (self.decayed_score(state, now) + self.config.weights.dot(signals)).clamp(0.0, 1.0);
 
         // Hard override rules from Blueprint §5
-        if signals.has_hard_override() {
+        if self.config.weights.has_hard_override(signals) {
             next = next.max(0.85);
         }
 
@@ -151,14 +168,14 @@ impl ScoringEngine {
 
     /// Choose the dominant countermeasure profile based on the active signal vector.
     pub fn select_profile(&self, signals: &SignalVector) -> LabyrinthProfile {
-        let api_score = (self.weights.w_bola * signals.f_bola)
-            .max(self.weights.w_rmc * signals.f_rmc)
-            .max(self.weights.w_cadence * signals.f_cadence);
-        let fuzzer_score = self.weights.w_fuzzer * signals.f_fuzzer;
-        let crawler_score = (self.weights.w_headless * signals.f_headless)
-            .max(self.weights.w_dom_trap * signals.f_dom_trap)
-            .max(self.weights.w_spoof_bot * signals.f_spoof_bot);
-        let ja4_score = self.weights.w_ja4_mismatch * signals.f_ja4_mismatch;
+        let api_score = (self.config.weights.w_bola * signals.f_bola)
+            .max(self.config.weights.w_rmc * signals.f_rmc)
+            .max(self.config.weights.w_cadence * signals.f_cadence);
+        let fuzzer_score = self.config.weights.w_fuzzer * signals.f_fuzzer;
+        let crawler_score = (self.config.weights.w_headless * signals.f_headless)
+            .max(self.config.weights.w_dom_trap * signals.f_dom_trap)
+            .max(self.config.weights.w_spoof_bot * signals.f_spoof_bot);
+        let ja4_score = self.config.weights.w_ja4_mismatch * signals.f_ja4_mismatch;
 
         if fuzzer_score >= api_score && fuzzer_score >= crawler_score && fuzzer_score > 0.0 {
             LabyrinthProfile::AntiCalibrationFuzzer
@@ -267,5 +284,20 @@ mod tests {
         assert_eq!(engine.pow_difficulty_bits(0.55), 14);
         assert_eq!(engine.pow_difficulty_bits(0.75), 16);
         assert_eq!(engine.pow_difficulty_bits(1.50), 24);
+    }
+
+    #[test]
+    fn a_signal_without_weight_is_ignored() {
+        let mut config = ScoringConfig::default();
+        config.weights.w_dom_trap = 0.0;
+        let engine = ScoringEngine::new(config);
+        let now = Instant::now();
+        let mut state = ThreatScoreState::new(now);
+        let signals = SignalVector {
+            f_dom_trap: 1.0,
+            ..Default::default()
+        };
+        let mode = engine.update(&mut state, &signals, now, false);
+        assert_eq!(mode, DefenseMode::TransparentPass);
     }
 }

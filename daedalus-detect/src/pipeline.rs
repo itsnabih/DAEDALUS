@@ -98,6 +98,11 @@ impl DetectionPipeline {
         }
     }
 
+    /// Difficulty of the challenge for an actor with this score.
+    pub fn pow_difficulty_bits(&self, score: f64) -> u8 {
+        self.scoring.pow_difficulty_bits(score)
+    }
+
     /// Tracked actors per `DefenseMode`, in the order of its variants. Visits all of them.
     pub fn actors_by_mode(&self) -> [u64; 4] {
         let now = Instant::now();

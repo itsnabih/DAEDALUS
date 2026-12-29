@@ -108,7 +108,7 @@ pub struct BodyFacts {
 }
 
 /// Continuous threat-score defense tiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DefenseMode {
     /// S(t) <= 0.30
     TransparentPass,
@@ -177,10 +177,6 @@ impl SignalVector {
             self.f_dom_trap,
             self.f_spoof_bot,
         ]
-    }
-
-    pub fn has_hard_override(&self) -> bool {
-        self.f_dom_trap > 0.0 || self.f_spoof_bot > 0.0
     }
 }
 

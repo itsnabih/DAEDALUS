@@ -28,7 +28,10 @@ impl From<Event> for Record {
                 };
                 let fields = json!({
                     "source": {"ip": e.client_ip},
-                    "http": {"request": {"method": e.method}},
+                    "http": {
+                        "request": {"method": e.method},
+                        "response": {"status_code": e.status},
+                    },
                     "url": {"path": e.path},
                     "user_agent": {"original": e.user_agent},
                     "daedalus": {
@@ -45,7 +48,7 @@ impl From<Event> for Record {
                         "score": e.score,
                         "signals": e.signals,
                         "action": e.action,
-                        "enforced": e.enforced,
+                        "sample_rate": e.sample_rate,
                         "profile": e.profile,
                     },
                 });

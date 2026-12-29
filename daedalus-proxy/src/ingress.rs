@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::Utc;
+use daedalus_core::config::Enforcement;
 use daedalus_core::error::{DaedalusError, Result};
 use daedalus_core::events::{EventSeverity, TtpEvent};
 use daedalus_core::types::{
@@ -24,14 +25,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::timeout;
-use tokio_rustls::TlsAcceptor;
 
 use crate::ebpf_bridge;
+use crate::exemptions::{AddressRanges, Exemptions};
 use crate::fingerprint::FingerprintExtractor;
 use crate::html_injector::{is_issued_beacon, issue_token, merge_robots_txt};
-use crate::proxy_protocol::{self, TrustedProxies};
+use crate::proxy_protocol;
 use crate::response_tap;
-use crate::tls;
+use crate::tls::{self, Certificate};
 use crate::upstream::{full_body, BodyError, ConnectionInfo, ProxyBody, UpstreamProxy};
 use crate::AppState;
 
@@ -47,6 +48,7 @@ const MAX_SOLUTION: usize = 512;
 const MAX_ROBOTS_TXT: usize = 512 * 1024;
 /// Time open requests get to finish on shutdown; container runtimes kill after 10 s.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
+const CERTIFICATE_CHECK: Duration = Duration::from_secs(60);
 const H2_KEEP_ALIVE: Duration = Duration::from_secs(30);
 
 const FORWARD: DefenseAction = DefenseAction::ForwardToUpstream {
@@ -59,8 +61,9 @@ const FORWARD: DefenseAction = DefenseAction::ForwardToUpstream {
 pub struct IngressServer {
     state: Arc<AppState>,
     upstream: Arc<UpstreamProxy>,
-    tls: Option<TlsAcceptor>,
-    trusted_proxies: TrustedProxies,
+    tls: Option<Arc<Certificate>>,
+    trusted_proxies: AddressRanges,
+    exemptions: Arc<Exemptions>,
     /// Tells connections to finish; each one holds a receiver until it is closed.
     closing: watch::Sender<bool>,
 }
@@ -74,7 +77,7 @@ impl IngressServer {
             Arc::clone(&state.metrics),
         )?);
         let tls = match (&server.tls_cert_path, &server.tls_key_path) {
-            (Some(cert), Some(key)) => Some(tls::load_acceptor(cert, key)?),
+            (Some(cert), Some(key)) => Some(Arc::new(Certificate::load(cert, key)?)),
             (None, None) => None,
             _ => {
                 return Err(DaedalusError::Config(
@@ -82,9 +85,11 @@ impl IngressServer {
                 ))
             }
         };
-        let trusted_proxies = TrustedProxies::parse(&server.trusted_proxies)?;
+        let trusted_proxies = AddressRanges::parse("trusted_proxies", &server.trusted_proxies)?;
+        let exemptions = Arc::new(Exemptions::new(&state.config.exemptions)?);
         Ok(Self {
             state,
+            exemptions,
             upstream,
             tls,
             trusted_proxies,
@@ -114,6 +119,7 @@ impl IngressServer {
         let server = Arc::new(self);
         tokio::select! {
             () = Arc::clone(&server).accept(listener) => {}
+            () = server.renew_certificate() => {}
             () = shutdown => {}
         }
         tracing::info!("shutting down");
@@ -123,6 +129,26 @@ impl IngressServer {
             .is_err()
         {
             tracing::warn!("closing connections that are still busy");
+        }
+    }
+
+    /// Pick up a renewed certificate without a restart, which would forget all scores.
+    async fn renew_certificate(&self) {
+        let Some(tls) = &self.tls else {
+            return std::future::pending().await;
+        };
+        loop {
+            tokio::time::sleep(CERTIFICATE_CHECK).await;
+            let tls = Arc::clone(tls);
+            let renewed = tokio::task::spawn_blocking(move || tls.renew()).await;
+            match renewed {
+                Ok(Ok(true)) => tracing::info!("TLS certificate renewed"),
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "new TLS certificate unusable; keeping the old one");
+                }
+                Err(err) => tracing::error!(error = %err, "TLS certificate check failed"),
+            }
         }
     }
 
@@ -189,12 +215,13 @@ impl IngressServer {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some(acceptor) = &self.tls else {
+        let Some(certificate) = &self.tls else {
             return self.serve_http(stream, conn, None, tcp_meta).await;
         };
         let (stream, ja4) = timeout(HANDSHAKE_TIMEOUT, async {
             let (stream, ja4) = tls::sniff_ja4(stream).await?;
-            Ok::<_, std::io::Error>((acceptor.accept(stream).await?, ja4))
+            let stream = certificate.acceptor().accept(stream).await?;
+            Ok::<_, std::io::Error>((stream, ja4))
         })
         .await??;
         self.serve_http(stream, conn, ja4, tcp_meta).await
@@ -219,10 +246,19 @@ impl IngressServer {
         let io = TokioIo::new(stream);
         let state = Arc::clone(&self.state);
         let upstream = Arc::clone(&self.upstream);
+        let exemptions = Arc::clone(&self.exemptions);
         let svc = service_fn(move |req: Request<Incoming>| {
             let (state, upstream) = (Arc::clone(&state), Arc::clone(&upstream));
             let (conn, ja4) = (conn.clone(), ja4.clone());
-            async move { handle_request(req, conn, ja4, tcp_meta, state, upstream).await }
+            let exempt = exemptions.cover(conn.client_ip, req.uri().path());
+            async move {
+                if exempt {
+                    state.metrics.exempt.inc();
+                    let req = req.map(|body| body.map_err(BodyError::from).boxed_unsync());
+                    return Ok(upstream.forward(req, &conn, false).await);
+                }
+                handle_request(req, conn, ja4, tcp_meta, state, upstream).await
+            }
         });
 
         // hyper-util's GracefulShutdown does not support connections with upgrades.
@@ -338,34 +374,38 @@ async fn handle_request(
         return Ok(upstream.forward(req, &conn, false).await);
     }
 
-    let enforce = !state.config.server.monitor_only;
+    let enforcement = state.config.server.enforcement;
     let now_unix = Utc::now().timestamp().unsigned_abs();
-    if enforce && ctx.path == CLEARANCE_PATH && req.method() == Method::POST {
+    if enforcement != Enforcement::Monitor
+        && ctx.path == CLEARANCE_PATH
+        && req.method() == Method::POST
+    {
         return Ok(redeem_clearance(req, &ctx, &state, conn.is_tls, now_unix).await);
     }
 
-    let mut decision = state.detection.evaluate_request(&ctx).await;
-    // Solving the challenge buys access for a while. Detection continues, so an actor that
-    // keeps misbehaving still ends up in the labyrinth.
-    if matches!(decision.action, DefenseAction::ServeWasmPow { .. })
-        && state.labyrinth.wasm_pow.is_cleared(&ctx, now_unix)
-    {
-        decision.action = FORWARD;
-    }
-    let action = match decision.action.clone() {
-        DefenseAction::ServeWasmPow { .. } | DefenseAction::RouteToLabyrinth { .. } if !enforce => {
-            FORWARD
-        }
-        action => action,
-    };
+    let decision = state.detection.evaluate_request(&ctx).await;
     let profile = match decision.action {
         DefenseAction::RouteToLabyrinth { profile, .. } => {
             Some(state.labyrinth.resolve_profile(profile, &ctx))
         }
         _ => None,
     };
+    let action = match (enforcement, decision.action) {
+        (_, action @ DefenseAction::ForwardToUpstream { .. }) => action,
+        (Enforcement::Monitor, _) => FORWARD,
+        (Enforcement::Full, action @ DefenseAction::RouteToLabyrinth { .. }) => action,
+        // Solving the challenge buys access for a while. Detection continues, so at full
+        // enforcement an actor that keeps misbehaving still ends up in the labyrinth.
+        _ if state.labyrinth.wasm_pow.is_cleared(&ctx, now_unix) => FORWARD,
+        (_, action @ DefenseAction::ServeWasmPow { .. }) => action,
+        (Enforcement::Challenge, DefenseAction::RouteToLabyrinth { .. }) => {
+            DefenseAction::ServeWasmPow {
+                difficulty_bits: state.detection.pow_difficulty_bits(decision.score),
+            }
+        }
+    };
 
-    let response = match action {
+    let response = match action.clone() {
         // The stylesheet itself is irrelevant; it must be refetched with every page.
         _ if ctx.beacon_verified => {
             let headers = [("content-type", "text/css"), ("cache-control", "no-store")]
@@ -445,8 +485,9 @@ async fn handle_request(
         mode: decision.mode,
         score: decision.score,
         signals: decision.signals,
-        action: decision.action,
-        enforced: enforce,
+        action,
+        status: response.status().as_u16(),
+        sample_rate: 1,
         profile,
     });
 
