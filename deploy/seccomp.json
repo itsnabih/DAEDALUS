@@ -78,6 +78,7 @@
         "rt_sigreturn",
         "sched_getaffinity",
         "sched_yield",
+        "sendmmsg",
         "sendmsg",
         "sendto",
         "set_robust_list",

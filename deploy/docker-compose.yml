@@ -17,6 +17,7 @@ services:
       - ../config/daedalus.toml:/app/config/daedalus.toml:ro
       - logs:/var/log/daedalus
     networks: [edge, backend]
+    depends_on: [app] # its error pages are sampled at startup
     user: nonroot
     read_only: true
     cap_drop: [ALL]
