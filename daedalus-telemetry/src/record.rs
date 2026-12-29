@@ -45,6 +45,7 @@ impl From<Event> for Record {
                         "score": e.score,
                         "signals": e.signals,
                         "action": e.action,
+                        "enforced": e.enforced,
                         "profile": e.profile,
                     },
                 });

@@ -22,7 +22,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
@@ -49,6 +49,11 @@ const MAX_ROBOTS_TXT: usize = 512 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 const H2_KEEP_ALIVE: Duration = Duration::from_secs(30);
 
+const FORWARD: DefenseAction = DefenseAction::ForwardToUpstream {
+    inject_tripwires: true,
+    harvest_ids: true,
+};
+
 /// Plane 2 ingress server orchestrating the full 5-plane pipeline per request:
 /// `TCP/TLS -> Bypass -> VerifiedBot -> JA4/JA4H + eBPF meta -> DetectionPipeline -> Action -> Telemetry`.
 pub struct IngressServer {
@@ -66,6 +71,7 @@ impl IngressServer {
         let upstream = Arc::new(UpstreamProxy::new(
             &server.upstream_addr,
             &state.config.hardening.bypass_header,
+            Arc::clone(&state.metrics),
         )?);
         let tls = match (&server.tls_cert_path, &server.tls_key_path) {
             (Some(cert), Some(key)) => Some(tls::load_acceptor(cert, key)?),
@@ -121,9 +127,9 @@ impl IngressServer {
     }
 
     async fn accept(self: Arc<Self>, listener: TcpListener) {
-        let slots = Arc::new(Semaphore::new(self.state.config.limits.max_connections));
+        let slots = &self.state.connection_slots;
         loop {
-            let permit = Arc::clone(&slots)
+            let permit = Arc::clone(slots)
                 .acquire_owned()
                 .await
                 .expect("connection semaphore is never closed");
@@ -332,8 +338,9 @@ async fn handle_request(
         return Ok(upstream.forward(req, &conn, false).await);
     }
 
+    let enforce = !state.config.server.monitor_only;
     let now_unix = Utc::now().timestamp().unsigned_abs();
-    if ctx.path == CLEARANCE_PATH && req.method() == Method::POST {
+    if enforce && ctx.path == CLEARANCE_PATH && req.method() == Method::POST {
         return Ok(redeem_clearance(req, &ctx, &state, conn.is_tls, now_unix).await);
     }
 
@@ -343,25 +350,41 @@ async fn handle_request(
     if matches!(decision.action, DefenseAction::ServeWasmPow { .. })
         && state.labyrinth.wasm_pow.is_cleared(&ctx, now_unix)
     {
-        decision.action = DefenseAction::ForwardToUpstream {
-            inject_tripwires: true,
-            harvest_ids: true,
-        };
+        decision.action = FORWARD;
     }
+    let action = match decision.action.clone() {
+        DefenseAction::ServeWasmPow { .. } | DefenseAction::RouteToLabyrinth { .. } if !enforce => {
+            FORWARD
+        }
+        action => action,
+    };
+    let profile = match decision.action {
+        DefenseAction::RouteToLabyrinth { profile, .. } => {
+            Some(state.labyrinth.resolve_profile(profile, &ctx))
+        }
+        _ => None,
+    };
 
-    let (response, profile) = match decision.action.clone() {
+    let response = match action {
         // The stylesheet itself is irrelevant; it must be refetched with every page.
         _ if ctx.beacon_verified => {
             let headers = [("content-type", "text/css"), ("cache-control", "no-store")]
                 .map(|(k, v)| (k.to_string(), v.to_string()));
-            (build_bytes_response(200, headers.into(), Vec::new()), None)
+            build_bytes_response(200, headers.into(), Vec::new())
         }
         DefenseAction::ForwardToUpstream {
             inject_tripwires: false,
             ..
-        } => (upstream.forward(req, &conn, false).await, None),
+        } => {
+            let resp = upstream.forward(req, &conn, false).await;
+            let elapsed = ctx.received_at.elapsed();
+            state.metrics.forward_seconds.observe(elapsed);
+            resp
+        }
         DefenseAction::ForwardToUpstream { .. } => {
             let resp = upstream.forward(req, &conn, true).await;
+            let elapsed = ctx.received_at.elapsed();
+            state.metrics.forward_seconds.observe(elapsed);
             let content_type = resp.headers().get(CONTENT_TYPE);
             let summary = ResponseSummary {
                 status: resp.status().as_u16(),
@@ -372,8 +395,7 @@ async fn handle_request(
             state.detection.observe_response(&ctx, &summary);
             let token = issue_token(&state.crypto, &ctx.actor_id.canonical_key());
             let detection = Arc::clone(&state.detection);
-            let resp = response_tap::instrument(resp, Arc::clone(&ctx), detection, &token);
-            (resp, None)
+            response_tap::instrument(resp, Arc::clone(&ctx), detection, &token)
         }
         DefenseAction::ServeWasmPow { difficulty_bits } => {
             // A challenged scanner receives no more backend 404s. Count its misses here so
@@ -387,21 +409,20 @@ async fn handle_request(
                 .labyrinth
                 .wasm_pow
                 .render_challenge(&ctx, difficulty_bits, now_unix);
-            (labyrinth_response(pow, &ctx, &state, 0), None)
+            labyrinth_response(pow, &ctx, &state, 0)
         }
         DefenseAction::RouteToLabyrinth {
             profile,
             trickle_ms,
         } => {
             let profile = state.labyrinth.resolve_profile(profile, &ctx);
-            let resp = match state.labyrinth.dispatch(profile, &ctx).await {
+            match state.labyrinth.dispatch(profile, &ctx).await {
                 Ok(resp) => labyrinth_response(resp, &ctx, &state, trickle_ms),
                 Err(err) => {
                     tracing::error!(error = %err, "labyrinth generation failed");
                     build_bytes_response(500, Vec::new(), b"internal error".to_vec())
                 }
-            };
-            (resp, Some(profile))
+            }
         }
     };
 
@@ -425,6 +446,7 @@ async fn handle_request(
         score: decision.score,
         signals: decision.signals,
         action: decision.action,
+        enforced: enforce,
         profile,
     });
 
@@ -448,6 +470,12 @@ async fn redeem_clearance(
         let pow = &state.labyrinth.wasm_pow;
         pow.redeem(&ctx.actor_id, solution, now_unix, secure)
     });
+    let result = if cookie.is_some() {
+        &state.metrics.pow_solved
+    } else {
+        &state.metrics.pow_rejected
+    };
+    result.inc();
     let mut headers = vec![("cache-control".to_string(), "no-store".to_string())];
     let status = if cookie.is_some() { 204 } else { 400 };
     headers.extend(cookie.map(|cookie| ("set-cookie".to_string(), cookie)));

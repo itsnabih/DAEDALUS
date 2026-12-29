@@ -28,6 +28,8 @@ pub struct TtpEvent {
     pub score: f64,
     pub signals: SignalVector,
     pub action: DefenseAction,
+    /// False if monitor-only mode forwarded the request instead of taking `action`.
+    pub enforced: bool,
     pub profile: Option<LabyrinthProfile>,
 }
 

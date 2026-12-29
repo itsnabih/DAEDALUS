@@ -6,6 +6,7 @@ pub mod ebpf_bridge;
 pub mod fingerprint;
 pub mod html_injector;
 pub mod ingress;
+pub mod metrics;
 pub mod mimicry;
 pub mod proxy_protocol;
 pub mod response_tap;
@@ -17,15 +18,18 @@ use std::sync::Arc;
 
 use daedalus_core::config::DaedalusConfig;
 use daedalus_core::crypto::CryptoContext;
+use daedalus_core::events::HoneyTokenEvent;
 use daedalus_core::honey::HoneyForge;
 use daedalus_core::traits::{BotVerifier, DetectionEngine, TcpMetaProvider, TelemetrySink};
 use daedalus_detect::{
     CadenceEngine, DetectionPipeline, FuzzerEngine, HeadlessEngine, RmcEngine, StateGraphEngine,
 };
 use daedalus_labyrinth::LabyrinthEngine;
-use daedalus_telemetry::AsyncJsonlLogger;
+use daedalus_telemetry::{AsyncJsonlLogger, TokenRegistry};
+use tokio::sync::Semaphore;
 
 use crate::bypass::BypassValidator;
+use crate::metrics::{MeteredSink, Metrics};
 use crate::mimicry::BackendMimicryProfile;
 use crate::verified_bots::VerifiedBotChecker;
 
@@ -37,6 +41,9 @@ pub struct AppState {
     pub labyrinth: Arc<LabyrinthEngine>,
     pub honey: Arc<HoneyForge>,
     pub telemetry: Arc<dyn TelemetrySink>,
+    pub metrics: Arc<Metrics>,
+    /// One permit per client connection.
+    pub connection_slots: Arc<Semaphore>,
     pub bot_verifier: Arc<dyn BotVerifier>,
     pub tcp_meta: Arc<dyn TcpMetaProvider>,
     pub mimicry: BackendMimicryProfile,
@@ -48,13 +55,19 @@ impl AppState {
     pub async fn from_config(config: DaedalusConfig, crypto: CryptoContext) -> Self {
         let crypto = Arc::new(crypto);
         let limits = &config.limits;
-        let telemetry: Arc<dyn TelemetrySink> =
-            Arc::new(AsyncJsonlLogger::spawn(&config.telemetry));
+        let metrics = Arc::new(Metrics::default());
+        let (registry, issued) = open_registry(config.canary.registry_path.as_deref());
+        let telemetry: Arc<dyn TelemetrySink> = Arc::new(MeteredSink {
+            inner: Arc::new(AsyncJsonlLogger::spawn(&config.telemetry)),
+            metrics: Arc::clone(&metrics),
+            registry,
+        });
         let honey = Arc::new(HoneyForge::new(
             Arc::clone(&crypto),
             Arc::clone(&telemetry),
             config.canary.clone(),
         ));
+        honey.restore(issued);
         let mimicry =
             BackendMimicryProfile::calibrate(&config.server.upstream_addr, &config.hardening).await;
         let engines: Vec<Arc<dyn DetectionEngine>> = vec![
@@ -79,12 +92,31 @@ impl AppState {
             )),
             honey,
             telemetry,
+            metrics,
+            connection_slots: Arc::new(Semaphore::new(limits.max_connections)),
             bot_verifier: Arc::new(VerifiedBotChecker::new(&config.verified_bots)),
             tcp_meta: ebpf_bridge::provider(&config),
             mimicry,
             bypass: BypassValidator::new(Arc::clone(&crypto), config.hardening.clone()),
             crypto,
             config,
+        }
+    }
+}
+
+/// A broken registry must not keep the site offline.
+fn open_registry(path: Option<&str>) -> (Option<TokenRegistry>, Vec<HoneyTokenEvent>) {
+    let Some(path) = path else {
+        return (None, Vec::new());
+    };
+    match TokenRegistry::open(path) {
+        Ok((registry, issued)) => {
+            tracing::info!(%path, tokens = issued.len(), "honey-token registry loaded");
+            (Some(registry), issued)
+        }
+        Err(err) => {
+            tracing::error!(%path, error = %err, "honey-tokens will be forgotten on restart");
+            (None, Vec::new())
         }
     }
 }

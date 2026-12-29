@@ -9,6 +9,9 @@ secret_key_env = "DAEDALUS_HMAC_SECRET"
 # TCP load balancers that send the PROXY protocol (v1 or v2). List only their addresses:
 # whoever is listed here can claim any client address.
 # trusted_proxies = ["10.0.0.0/24"]
+# true: score and log as usual, but forward every request. Recommended for the first weeks:
+# look for legitimate visitors among the events whose action is not ForwardToUpstream.
+monitor_only = false
 
 [limits]
 max_tracked_actors = 100_000
@@ -41,12 +44,18 @@ allowed_suffixes = [".googlebot.com", ".search.msn.com", ".applebot.apple.com"]
 jsonl_path = "/var/log/daedalus/ttp_events.jsonl"
 otlp_endpoint = "" # Optional OTLP/HTTP collector: "http://127.0.0.1:4318"
 
+# Optional: Prometheus metrics at /metrics. No authentication: never expose this address.
+[metrics]
+# listen_addr = "127.0.0.1:9100"
+
 # Optional: embed callback addresses in honey-tokens. Use a domain unrelated to the site.
 [canary]
 # public_url = "http://canary.example.net:9090"  # reaches server.canary_listen_addr
 # dns_listen_addr = "0.0.0.0:5353"               # forward public UDP port 53 here
 # dns_zone = "t.example.net"                     # NS record must point to this host
 # dns_answer = "192.0.2.10"
+# Who received which honey-token, kept across restarts. Exclude this file from log rotation.
+registry_path = "/var/log/daedalus/honey_tokens.db"
 
 # Optional: drop SYN floods in the kernel (Linux, `--features ebpf`, CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN).
 [ebpf]

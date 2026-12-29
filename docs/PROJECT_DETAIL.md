@@ -332,6 +332,22 @@ Suburutan, bukan deret berurutan, dipakai karena worker paralel mengacak urutan 
 
 Ekstraksi ID dan kata memakai pemindai JSON inkremental yang menerima potongan di posisi mana pun, menyimpan hanya kunci dan nilai saat ini (maksimal 512 byte), dan menoleransi JSON rusak.
 
+### 8.3 Mode pantau
+
+Dengan `server.monitor_only = true`, semua request dinilai dan dicatat seperti biasa, tetapi selalu diteruskan ke backend. Gunakan mode ini pada minggu-minggu pertama untuk mencari salah tuduh sebelum penindakan dinyalakan.
+
+- Log memuat tindakan yang seharusnya diambil, dengan `"enforced": false`.
+- Batas SYN di kernel ikut dinonaktifkan.
+- Tripwire (beacon CSS dan honey-link) tetap disisipkan ke HTML, `robots.txt` tetap ditambah, dan URL beacon tetap dijawab proxy. Tanpa itu, sinyal `f_headless` dan `f_dom_trap` tidak terukur.
+- Angkanya tidak persis sama dengan mode penindakan: scanner yang tidak dihentikan terus mengumpulkan skor, dan pengunjung tidak bisa menurunkannya lewat proof-of-work.
+
+Contoh mencari aktor yang akan terkena tindakan:
+
+```bash
+jq -r 'select(.daedalus.enforced == false and .daedalus.action.ForwardToUpstream == null)
+  | [.daedalus.actor, .user_agent.original, .url.path] | @tsv' ttp_events.jsonl | sort | uniq -c | sort -rn | head
+```
+
 ## 9. Plane 4: labirin dan kontramedis
 
 ### 9.1 Determinisme
@@ -401,7 +417,11 @@ cookie _cv = {kedaluwarsa}.{HMAC}                       berlaku 15 menit
 | `jwt` | JWT HS256, `jti` berisi canary | Terbaca langsung dari token |
 | `webhook_url` | `{public_url}/hooks/{canary}` | Terbaca langsung dari token |
 
-Tag adalah HMAC, jadi token asli dapat dibedakan dari string acak. Registri menampung 50.000 token selama 7 hari dan hilang saat restart. Token lama tetap dikenali sebagai asli tetapi tanpa aktor; pasangannya dapat dicari pada event `honey-token-issued` di log. Kunci rahasia AWS tidak pernah dikirim klien AWS lewat jaringan, sehingga tidak dilacak.
+Tag adalah HMAC, jadi token asli dapat dibedakan dari string acak. Registri menampung 50.000 token selama 7 hari.
+
+Bila `canary.registry_path` diisi, registri juga disimpan ke berkas (satu JSON per baris) dan dimuat ulang saat start, sehingga token yang dicuri sebelum restart tetap mengarah ke aktornya. Berkas ditulis oleh thread tersendiri lewat antrean 8.192 token, terpisah dari antrean log. Saat start dan setiap mencapai 100.000 baris, berkas ditulis ulang tanpa token kedaluwarsa atau berulang. Baris yang terpotong karena crash dilewati. Satu berkas hanya untuk satu proses. Bila berkas tidak bisa dibuka, proxy tetap berjalan dengan registri di memori.
+
+Token yang sudah terlupakan tetap dikenali sebagai asli, tetapi tanpa aktor; pasangannya dapat dicari pada event `honey-token-issued` di log. Kunci rahasia AWS tidak pernah dikirim klien AWS lewat jaringan, sehingga tidak dilacak.
 
 Token canary (`jwt`, `webhook_url`) **hanya ditandatangani, tidak dienkripsi**: isinya Base64 dari jenis dan kunci aktor. Penyerang yang membongkarnya dapat melihat prefix IP dan fingerprint miliknya sendiri.
 
@@ -434,6 +454,7 @@ Satu dokumen JSON per baris, mengikuti Elastic Common Schema 8.11:
     "score": 0.85,
     "signals": {"f_dom_trap": 1.0, "…": 0.0},
     "action": {"RouteToLabyrinth": {"profile": "InfiniteHtmlCrawler", "trickle_ms": 450}},
+    "enforced": true,
     "profile": "InfiniteHtmlCrawler"
   }
 }
@@ -445,6 +466,8 @@ Satu dokumen JSON per baris, mengikuti Elastic Common Schema 8.11:
 | `honey-token-issued` | Token pertama kali diberikan ke aktor | 10 Low |
 | `honey-token-used` | Token muncul di canary catcher | 21 Critical |
 
+`action` adalah tindakan yang dipilih. Bila `enforced` bernilai `false`, tindakan itu hanya dicatat karena [mode pantau](#83-mode-pantau) aktif.
+
 `options_hash` ditulis sebagai teks karena banyak pembaca JSON membulatkan angka 64-bit. Query string tidak dicatat.
 
 Event masuk antrean 8.192; bila penuh, event dibuang dan jumlahnya dilaporkan, sehingga disk yang lambat tidak menahan request. Penulisan per kelompok maksimal 256 event. Bila berkas tidak bisa dibuka, event ditulis ke log proses. Berkas **tidak dirotasi** oleh DAEDALUS.
@@ -452,6 +475,27 @@ Event masuk antrean 8.192; bila penuh, event dibuang dan jumlahnya dilaporkan, s
 ### 10.4 OpenTelemetry
 
 Bila `otlp_endpoint` diisi (contoh `http://127.0.0.1:4318`), event juga dikirim sebagai log OTLP/HTTP JSON ke `{endpoint}/v1/logs`. Hanya `http://`. Kegagalan pengiriman dicatat dan tidak diulang.
+
+### 10.5 Metrik
+
+Bila `metrics.listen_addr` diisi (contoh `127.0.0.1:9100`), `GET /metrics` menyajikan metrik format teks Prometheus. Endpoint ini **tanpa autentikasi**, jadi jangan dibuka ke internet. Di container, pakai `0.0.0.0:9100` tanpa mempublikasikan port-nya.
+
+| Metrik | Isi |
+| --- | --- |
+| `daedalus_monitor_only` | 1 bila mode pantau aktif |
+| `daedalus_requests_total{mode,action}` | Request yang dinilai, menurut mode dan tindakan yang dipilih |
+| `daedalus_signals_total{signal}` | Request yang memicu tiap sinyal |
+| `daedalus_actors{mode}` | Aktor terlacak menurut mode saat ini |
+| `daedalus_pow_solutions_total{result}` | Jawaban proof-of-work: `solved` atau `rejected` |
+| `daedalus_honey_tokens_total{event}` | Token `issued` dan `used` |
+| `daedalus_upstream_responses_total{class}` | Respons backend, `1xx` sampai `5xx` |
+| `daedalus_upstream_errors_total{kind}` | Backend tidak menjawab: `failed` atau `timeout` |
+| `daedalus_upstream_seconds` | Histogram waktu sampai header respons backend |
+| `daedalus_forward_seconds` | Sama, termasuk deteksi di proxy |
+| `daedalus_connections`, `daedalus_connections_max` | Koneksi klien terbuka dan batasnya |
+| `daedalus_telemetry_dropped_total` | Event log yang dibuang karena antrean penuh |
+
+Request dengan header bypass tidak masuk `daedalus_requests_total`. Tanda awal salah tuduh: `solved` yang naik (scanner jarang menyelesaikan proof-of-work) atau porsi `action` selain `forward` yang tiba-tiba melonjak.
 
 ## 11. Kriptografi
 
@@ -511,6 +555,7 @@ Berkas `.env` di direktori kerja dimuat otomatis; variabel yang sudah ada di lin
 | `secret_key_env` | `DAEDALUS_HMAC_SECRET` | Nama variabel rahasia. |
 | `tls_cert_path`, `tls_key_path` | kosong | PEM. Keduanya atau tidak sama sekali. |
 | `trusted_proxies` | `[]` | Alamat atau CIDR load balancer yang mengirim PROXY protocol. |
+| `monitor_only` | `false` | Hanya menilai dan mencatat; semua request diteruskan. |
 | **`[limits]`** | | |
 | `max_tracked_actors` | 100.000 | Kapasitas setiap cache per aktor. |
 | `actor_ttl_secs` | 900 | Aktor dilupakan setelah idle selama ini. |
@@ -534,9 +579,12 @@ Berkas `.env` di direktori kerja dimuat otomatis; variabel yang sudah ada di lin
 | **`[telemetry]`** | | |
 | `jsonl_path` | `/var/log/daedalus/ttp_events.jsonl` | Berkas log. |
 | `otlp_endpoint` | kosong | URL dasar kolektor. |
+| **`[metrics]`** (opsional) | | |
+| `listen_addr` | kosong | Alamat internal untuk `/metrics`; kosong berarti nonaktif. |
 | **`[canary]`** (opsional) | | |
 | `public_url` | kosong | URL publik canary HTTP. |
 | `dns_listen_addr`, `dns_zone`, `dns_answer` | kosong | Canary DNS. |
+| `registry_path` | kosong | Berkas registri honey-token; kosong berarti hanya di memori. Contoh konfigurasi mengisinya. |
 | **`[ebpf]`** (opsional) | | |
 | `interface` | kosong | Antarmuka yang menghadap klien; kosong berarti nonaktif. |
 | `syn_rate_per_ip` | 1.000 | SYN per detik per IPv4 atau `/64` IPv6; 0 tanpa batas. |
@@ -597,13 +645,15 @@ Uji XDP wajib dijalankan setelah mengubah program BPF: kompilasi yang berhasil t
 
 ### 14.5 Daftar periksa produksi
 
+- [ ] Mulai dengan `monitor_only = true`; nyalakan penindakan setelah log bersih dari salah tuduh.
 - [ ] Rahasia acak, tidak dipakai di lingkungan lain.
+- [ ] `metrics.listen_addr` hanya bisa dicapai dari jaringan internal.
 - [ ] Klien terhubung langsung ke DAEDALUS, atau lewat load balancer TCP dengan PROXY protocol yang terdaftar di `trusted_proxies`.
 - [ ] Backend hanya bisa dicapai lewat DAEDALUS.
 - [ ] TLS diaktifkan; tanpa itu JA4 tidak tersedia.
 - [ ] Backend sudah hidup sebelum DAEDALUS dijalankan, agar kalibrasi mimicry berhasil.
 - [ ] Batas file descriptor minimal dua kali jumlah koneksi yang diharapkan.
-- [ ] Rotasi log disiapkan dengan metode salin-lalu-kosongkan (`copytruncate`), karena proxy tidak membuka ulang berkasnya.
+- [ ] Rotasi log disiapkan dengan metode salin-lalu-kosongkan (`copytruncate`), karena proxy tidak membuka ulang berkasnya. Berkas `registry_path` tidak ikut dirotasi.
 - [ ] `robots.txt` diperiksa lewat proxy.
 - [ ] Pemindai internal dan pemantau memakai header bypass.
 
@@ -635,13 +685,15 @@ Uji XDP wajib dijalankan setelah mengubah program BPF: kompilasi yang berhasil t
 
 Uji beban menjalankan binary sesungguhnya dengan 4.200 pengunjung, masing-masing dari `/24` sendiri. Setiap pengunjung membuka koneksi baru, memuat halaman, beacon, dan 8 aset, lalu berhenti 2–6 detik. Bersamaan dengan itu 50 scanner mengirim path yang tidak ada. Uji ini gagal bila ada satu saja request pengunjung yang gagal atau dialihkan. `STRESS_SECS=300` memperpanjangnya untuk mencari kebocoran memori.
 
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) menjalankan format, clippy, dan `cargo test` di Windows dan Linux, serta `test-xdp.sh` di Linux, untuk setiap push ke `main` dan pull request. Uji latensi dan beban tetap manual, karena hasilnya tidak stabil di runner bersama.
+
 ### 16.2 Hasil
 
 Diukur 29 Desember 2026 di satu laptop (8 CPU logis, 16 GB) dengan WSL2, kernel 6.18. Generator beban, backend, dan proxy berbagi CPU yang sama, jadi angka di server terpisah akan berbeda.
 
 | Uji | Target | Hasil |
 | --- | --- | --- |
-| Unit dan end-to-end | Semua lolos | 83 di Windows, 84 di Linux |
+| Unit dan end-to-end | Semua lolos | 88 di Windows, 89 di Linux |
 | Laju pengunjung (240 detik) | ≥ 10.000 req/detik | 10.476 req/detik |
 | Request pengunjung gagal atau salah tuduh | 0 | 0 |
 | Latensi halaman saat beban, p50 / p99 | – | 0,9 ms / 3,7 ms |
@@ -654,7 +706,7 @@ Diukur 29 Desember 2026 di satu laptop (8 CPU logis, 16 GB) dengan WSL2, kernel 
 | `ffuf -ac` lewat proxy | Kalibrasi gagal | 110 hasil palsu dari 150 kata |
 | RSS dengan 300 crawler | < 50 MB | 39 MB |
 
-Tiga baris terakhir diukur pada Phase 4. Tambahan latensi untuk respons polos dekat dengan batas 2 ms di WSL; di Windows pada mesin yang sama hasilnya 0,6–0,7 ms.
+Tiga baris terakhir diukur pada Phase 4. Setelah mode pantau, metrik, dan registri ditambahkan, tambahan latensi p99 HTML di WSL berkisar 1,6–4,4 ms dalam empat putaran, dua di antaranya di atas 2 ms. Versi sebelumnya, diuji bergantian di mesin yang sama, mencatat 1,2–1,8 ms dalam tiga putaran dengan p50 setara. Ukur ulang di server sungguhan sebelum mengandalkan angka ini. Tambahan latensi untuk respons polos dekat dengan batas 2 ms di WSL; di Windows pada mesin yang sama hasilnya 0,6–0,7 ms.
 
 Yang juga dijalankan sungguhan: image container dengan semua pembatasannya (mode biasa dan mode eBPF), unit systemd dengan eBPF sebagai user nonroot, dan `egress.nft`. Container diuji dengan Podman, bukan Docker.
 
@@ -690,7 +742,7 @@ Pemakaian memori mengikuti jumlah aktor aktif, bukan jumlah request. Sebagian be
 
 1. **CDN dan load balancer yang hanya mengirim alamat klien lewat header HTTP** (misalnya `CF-Connecting-IP` atau `X-Forwarded-For`) tidak didukung. Semua pengunjung akan terlihat sebagai satu alamat. Load balancer TCP didukung lewat [PROXY protocol](#77-proxy-protocol), tetapi batas SYN di kernel ikut nonaktif.
 2. **Skor dipakai bersama** oleh pengguna dengan browser yang sama di satu `/24` (kantor, NAT operator). Satu pelaku dapat memengaruhi tetangganya sampai skornya turun.
-3. **State hanya di memori satu proses.** Tidak ada sinkronisasi antar-instance, dan restart menghapus skor serta registri honey-token.
+3. **State hanya milik satu proses.** Tidak ada sinkronisasi antar-instance, dan restart menghapus skor. Registri honey-token bertahan bila `registry_path` diisi.
 4. **Kunci AWS dan Stripe palsu** hanya terdeteksi bila dikirim ke canary listener. Pemakaiannya langsung ke AWS atau Stripe tidak terlihat.
 5. **Batas SYN bersifat per sumber.** Banjir dari banyak alamat palsu tetap membutuhkan SYN cookie kernel dan perlindungan di sisi jaringan.
 6. **Header ekstensi IPv6 dan VLAN bertumpuk** dilewatkan tanpa batas laju.
@@ -724,6 +776,8 @@ Aturan yang dijaga di kode ini:
 | `XDP program not attached` | Kapabilitas kurang atau nama antarmuka salah. Proxy tetap berjalan tanpa Plane 1. |
 | `[ebpf] needs Linux and a build with --features ebpf` | Binary dibangun tanpa fitur `ebpf`. |
 | `unable to open telemetry JSONL file` | Direktori log tidak dapat ditulis. Event dialihkan ke log proses. |
+| `honey-tokens will be forgotten on restart` | Berkas `registry_path` atau direktorinya tidak dapat ditulis. |
+| Tidak ada request yang ditindak | `monitor_only = true` (ada peringatan saat start). |
 | `telemetry overloaded; events dropped` | Disk terlalu lambat untuk laju event. |
 | Semua pengunjung mendapat tantangan | Hampir pasti ada proxy lain di depan DAEDALUS yang tidak mengirim PROXY protocol. |
 | `no client address` | Load balancer di `trusted_proxies` tidak mengirim header PROXY, atau ada klien biasa di rentang itu. |

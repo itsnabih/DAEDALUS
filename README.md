@@ -84,6 +84,8 @@ cargo test --release -p daedalus-proxy --test stress -- --ignored --nocapture
 | `deploy/seccomp.json` | Daftar izin syscall untuk container |
 | `deploy/egress.nft` | Membatasi koneksi keluar ke backend dan DNS |
 
+Untuk pemasangan pertama, nyalakan **mode pantau** (`monitor_only = true`): semua dinilai dan dicatat, tetapi tidak ada request yang ditindak ([detail](docs/PROJECT_DETAIL.md#83-mode-pantau)). Metrik Prometheus tersedia lewat `[metrics] listen_addr` ([daftar](docs/PROJECT_DETAIL.md#105-metrik)).
+
 Load balancer TCP di depan DAEDALUS harus mengirim PROXY protocol dan alamatnya didaftarkan di `trusted_proxies` ([detail](docs/PROJECT_DETAIL.md#77-proxy-protocol)). CDN dan load balancer yang hanya mengirim alamat klien lewat header HTTP belum didukung: semua pengunjung akan terlihat sebagai satu alamat.
 
 ### Rebuild Modul PoW WebAssembly

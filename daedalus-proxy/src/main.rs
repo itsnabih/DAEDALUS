@@ -5,7 +5,7 @@ use anyhow::Context;
 use daedalus_core::config::DaedalusConfig;
 use daedalus_core::crypto::CryptoContext;
 use daedalus_proxy::ingress::IngressServer;
-use daedalus_proxy::AppState;
+use daedalus_proxy::{metrics, AppState};
 use daedalus_telemetry::CanaryCatcherServer;
 use tracing_subscriber::EnvFilter;
 
@@ -46,6 +46,18 @@ async fn main() -> anyhow::Result<()> {
             tracing::error!(error = %err, "canary catcher exited");
         }
     });
+
+    if let Some(addr) = state.config.metrics.listen_addr.clone() {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(err) = metrics::run(state, &addr).await {
+                tracing::error!(error = %err, "metrics listener exited");
+            }
+        });
+    }
+    if state.config.server.monitor_only {
+        tracing::warn!("monitor-only mode: attacks are logged, not stopped");
+    }
 
     ingress
         .run(shutdown_signal())

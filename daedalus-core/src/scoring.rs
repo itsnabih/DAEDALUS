@@ -102,11 +102,7 @@ impl ScoringEngine {
             return state.mode;
         }
 
-        let dt_secs = now
-            .saturating_duration_since(state.last_updated)
-            .as_secs_f64();
-        let decayed = state.score * (-self.config.decay_lambda * dt_secs).exp();
-        let mut next = (decayed + self.weights.dot(signals)).clamp(0.0, 1.0);
+        let mut next = (self.decayed_score(state, now) + self.weights.dot(signals)).clamp(0.0, 1.0);
 
         // Hard override rules from Blueprint §5
         if signals.has_hard_override() {
@@ -125,6 +121,14 @@ impl ScoringEngine {
             _ => None,
         };
         state.mode
+    }
+
+    /// The actor's score at `now` without new evidence.
+    pub fn decayed_score(&self, state: &ThreatScoreState, now: Instant) -> f64 {
+        let dt_secs = now
+            .saturating_duration_since(state.last_updated)
+            .as_secs_f64();
+        state.score * (-self.config.decay_lambda * dt_secs).exp()
     }
 
     pub fn classify_mode(&self, score: f64) -> DefenseMode {

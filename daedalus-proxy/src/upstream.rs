@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use daedalus_core::error::{DaedalusError, Result};
@@ -15,6 +15,8 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::sync::OwnedSemaphorePermit;
+
+use crate::metrics::Metrics;
 
 /// Failure while streaming a body. Concrete rather than boxed: rustc cannot prove futures
 /// holding `Box<dyn Error>` bodies to be `Send`.
@@ -108,10 +110,11 @@ pub struct UpstreamProxy {
     /// Bypass credential header; removed so the secret never reaches the backend.
     bypass_header: Option<HeaderName>,
     client: Client<HttpConnector, ProxyBody>,
+    metrics: Arc<Metrics>,
 }
 
 impl UpstreamProxy {
-    pub fn new(upstream_addr: &str, bypass_header: &str) -> Result<Self> {
+    pub fn new(upstream_addr: &str, bypass_header: &str, metrics: Arc<Metrics>) -> Result<Self> {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
@@ -124,6 +127,7 @@ impl UpstreamProxy {
             base: parse_base(upstream_addr)?,
             bypass_header: HeaderName::from_bytes(bypass_header.as_bytes()).ok(),
             client,
+            metrics,
         })
     }
 
@@ -153,14 +157,21 @@ impl UpstreamProxy {
         *req.uri_mut() = uri;
         *req.version_mut() = Version::HTTP_11;
 
+        let started = Instant::now();
         let result = tokio::time::timeout(RESPONSE_HEAD_TIMEOUT, self.client.request(req)).await;
         let mut resp = match result {
-            Ok(Ok(resp)) => resp,
+            Ok(Ok(resp)) => {
+                self.metrics
+                    .upstream_responded(resp.status(), started.elapsed());
+                resp
+            }
             Ok(Err(err)) => {
+                self.metrics.upstream_failed.inc();
                 tracing::warn!(error = ?err, "upstream request failed");
                 return plain_response(StatusCode::BAD_GATEWAY);
             }
             Err(_) => {
+                self.metrics.upstream_timeout.inc();
                 tracing::warn!("upstream response timed out");
                 return plain_response(StatusCode::GATEWAY_TIMEOUT);
             }

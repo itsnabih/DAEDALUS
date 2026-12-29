@@ -10,7 +10,7 @@ use bytes::Bytes;
 use daedalus_core::config::DaedalusConfig;
 use daedalus_core::crypto::CryptoContext;
 use daedalus_proxy::ingress::IngressServer;
-use daedalus_proxy::AppState;
+use daedalus_proxy::{metrics, AppState};
 use daedalus_telemetry::CanaryCatcherServer;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -795,6 +795,89 @@ async fn untrusted_peers_cannot_forge_their_address() {
     assert!(!response.contains("x-backend"), "{response}");
     let direct = raw_get(proxy.addr, b"", "/headers").await;
     assert!(direct.contains("x-forwarded-for: 127.0.0.1\n"), "{direct}");
+}
+
+#[tokio::test]
+async fn monitor_only_mode_judges_but_never_interferes() {
+    let proxy = start_custom_proxy(start_upstream().await, None, |config| {
+        config.server.monitor_only = true;
+    })
+    .await;
+    let html = text(proxy.get("/shop").await).await;
+    // The trap would send an enforcing proxy's client to the labyrinth for good.
+    let trap = proxy.get(&find_url(&html, "/_s/")).await;
+    assert_eq!(trap.status(), 404);
+    assert!(trap.headers().contains_key("x-backend"));
+    for i in 0..30 {
+        let resp = proxy.get(&format!("/missing{i}")).await;
+        assert!(resp.headers().contains_key("x-backend"), "{i}");
+    }
+    assert!(proxy.reaches_backend("/fast").await);
+
+    proxy.state.telemetry.flush().await;
+    let log = std::fs::read_to_string(&proxy.state.config.telemetry.jsonl_path).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    let verdict = &last["daedalus"];
+    assert_eq!(verdict["mode"], "CognitiveLabyrinth");
+    assert!(verdict["action"]["RouteToLabyrinth"].is_object());
+    assert_eq!(verdict["enforced"], false);
+    let page = metrics::render(&proxy.state);
+    assert!(page.contains("daedalus_monitor_only 1\n"), "{page}");
+}
+
+#[tokio::test]
+async fn metrics_reflect_traffic() {
+    let proxy = start_proxy(start_upstream().await, None).await;
+    let html = text(proxy.get("/shop").await).await;
+    proxy.get(&find_url(&html, "/_s/")).await;
+    proxy.get("/.env").await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(metrics::serve(Arc::clone(&proxy.state), listener));
+    let get = |path: &str| client(false).get(format!("http://{addr}{path}").parse().unwrap());
+    assert_eq!(get("/").await.unwrap().status(), 404);
+    let page = text(get("/metrics").await.unwrap()).await;
+    for line in [
+        "daedalus_monitor_only 0",
+        "daedalus_requests_total{mode=\"transparent\",action=\"forward\"} 1",
+        "daedalus_requests_total{mode=\"labyrinth\",action=\"labyrinth\"} 2",
+        "daedalus_signals_total{signal=\"dom_trap\"} 1",
+        "daedalus_actors{mode=\"labyrinth\"} 1",
+        "daedalus_upstream_responses_total{class=\"2xx\"} 1",
+        "daedalus_upstream_errors_total{kind=\"failed\"} 0",
+        "daedalus_forward_seconds_count 1",
+        "daedalus_telemetry_dropped_total 0",
+    ] {
+        assert!(page.lines().any(|l| l == line), "{line}\n{page}");
+    }
+    let issued = page.lines().find_map(|l| {
+        let count = l.strip_prefix("daedalus_honey_tokens_total{event=\"issued\"} ")?;
+        count.parse::<u32>().ok()
+    });
+    assert!(issued.unwrap() > 0, "{page}");
+}
+
+#[tokio::test]
+async fn honey_tokens_lead_to_their_actor_after_a_restart() {
+    let dir = TempDir::new();
+    let path = dir.file("tokens.db");
+    let upstream = start_upstream().await;
+    let start = || {
+        start_custom_proxy(upstream, None, |config| {
+            config.canary.registry_path = Some(path.clone());
+        })
+    };
+    let proxy = start().await;
+    let html = text(proxy.get("/shop").await).await;
+    proxy.get(&find_url(&html, "/_s/")).await;
+    let env = text(proxy.get("/.env").await).await;
+    let known = proxy.state.honey.identify(&env);
+    assert!(!known.is_empty() && known.iter().all(|t| t.actor_key.is_some()));
+    proxy.state.telemetry.flush().await;
+
+    let restarted = start().await;
+    assert_eq!(restarted.state.honey.identify(&env), known);
 }
 
 #[tokio::test]

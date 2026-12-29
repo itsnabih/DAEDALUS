@@ -21,9 +21,9 @@ const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const BASE32_LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
 const BASE62: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-const MAX_REMEMBERED: u64 = 50_000;
+pub const MAX_REMEMBERED: u64 = 50_000;
 /// Stolen keys are often tried days later.
-const REMEMBER_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+pub const REMEMBER_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAX_WORDS: usize = 2048;
 const MAX_WORD_LEN: usize = 4096;
 
@@ -65,15 +65,16 @@ const SHAPES: [&Shape; 3] = [&AWS_KEY, &STRIPE_KEY, &DNS_LABEL];
 pub struct FoundToken {
     pub token: String,
     pub kind: String,
-    /// `None` if the token is genuine but was issued before the last restart. The
-    /// telemetry log then still holds the matching issue record.
+    /// `None` if the token is genuine but no longer remembered. The telemetry log may still
+    /// hold the matching issue record.
     pub actor_key: Option<String>,
 }
 
 /// Issues honey-tokens and recognizes them when they come back.
 pub struct HoneyForge {
     crypto: Arc<CryptoContext>,
-    issued: Cache<String, (String, &'static str)>,
+    /// Token to `ActorId::canonical_key`.
+    issued: Cache<String, String>,
     telemetry: Arc<dyn TelemetrySink>,
     canary: CanaryConfig,
 }
@@ -92,6 +93,13 @@ impl HoneyForge {
                 .build(),
             telemetry,
             canary,
+        }
+    }
+
+    /// Remember tokens issued before a restart.
+    pub fn restore(&self, tokens: impl IntoIterator<Item = HoneyTokenEvent>) {
+        for event in tokens {
+            self.issued.insert(event.token, event.actor_key);
         }
     }
 
@@ -123,7 +131,7 @@ impl HoneyForge {
         let entry = self
             .issued
             .entry_by_ref(&token)
-            .or_insert_with(|| (actor_key.clone(), shape.kind));
+            .or_insert_with(|| actor_key.clone());
         if entry.is_fresh() {
             self.telemetry.emit_honey_token(HoneyTokenEvent {
                 timestamp: Utc::now(),
@@ -237,7 +245,7 @@ impl HoneyForge {
                 continue;
             };
             if self.tag(shape, id) == tag {
-                let actor_key = self.issued.get(&token).map(|(actor, _)| actor);
+                let actor_key = self.issued.get(&token);
                 return Some(FoundToken {
                     token,
                     kind: shape.kind.to_string(),
@@ -320,10 +328,18 @@ mod tests {
     #[test]
     fn genuine_tokens_survive_a_restart_and_fakes_do_not_match() {
         let sink = Arc::new(Recorder::default());
-        let token = forge(Arc::clone(&sink)).aws_access_key(&actor("192.0.2.0/24"));
-        let found = forge(sink).identify(&token);
+        let owner = actor("192.0.2.0/24");
+        let token = forge(Arc::clone(&sink)).aws_access_key(&owner);
+        let restarted = forge(Arc::clone(&sink));
+        let found = restarted.identify(&token);
         assert_eq!(found[0].kind, "aws_access_key");
         assert_eq!(found[0].actor_key, None);
+        let issued = sink.0.lock().unwrap().clone();
+        restarted.restore(issued);
+        let found = restarted.identify(&token);
+        assert_eq!(found[0].actor_key, Some(owner.canonical_key()));
+        restarted.aws_access_key(&owner);
+        assert_eq!(sink.0.lock().unwrap().len(), 1, "not recorded again");
         for fake in [
             "AKIAIOSFODNN7EXAMPLE",
             concat!("sk_live", "_abcdefghijklmnopqrstuvwx"),

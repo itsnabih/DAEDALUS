@@ -132,6 +132,10 @@ mod xdp {
             // A load balancer opens the connections of all clients from a few addresses.
             let behind_proxy = !config.server.trusted_proxies.is_empty();
             let rate = match config.ebpf.syn_rate_per_ip {
+                rate if rate > 0 && config.server.monitor_only => {
+                    tracing::warn!("monitor-only mode; kernel SYN rate limit disabled");
+                    0
+                }
                 rate if rate > 0 && behind_proxy => {
                     tracing::warn!("trusted_proxies is set; kernel SYN rate limit disabled");
                     0

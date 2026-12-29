@@ -62,6 +62,7 @@ impl AsyncJsonlLogger {
         tokio::spawn(async move {
             let mut file = open_log(&path).await;
             let mut events = Vec::with_capacity(BATCH);
+            let mut reported = 0;
             while rx.recv_many(&mut events, BATCH).await > 0 {
                 let count = events.len() as u64;
                 let records: Vec<Record> = events.drain(..).map(Record::from).collect();
@@ -83,9 +84,13 @@ impl AsyncJsonlLogger {
                 if let Some(otlp) = &otlp {
                     otlp.export(records);
                 }
-                let lost = lost.swap(0, Ordering::Relaxed);
-                if lost > 0 {
-                    tracing::warn!(lost, "telemetry overloaded; events dropped");
+                let lost = lost.load(Ordering::Relaxed);
+                if lost > reported {
+                    tracing::warn!(
+                        lost = lost - reported,
+                        "telemetry overloaded; events dropped"
+                    );
+                    reported = lost;
                 }
             }
         });
@@ -117,6 +122,10 @@ impl TelemetrySink for AsyncJsonlLogger {
 
     fn emit_honey_token(&self, event: HoneyTokenEvent) {
         self.send(Event::HoneyToken(event));
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     async fn flush(&self) {

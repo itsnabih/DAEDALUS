@@ -16,6 +16,8 @@ pub struct DaedalusConfig {
     pub verified_bots: VerifiedBotsConfig,
     pub telemetry: TelemetryConfig,
     #[serde(default)]
+    pub metrics: MetricsConfig,
+    #[serde(default)]
     pub canary: CanaryConfig,
     #[serde(default)]
     pub ebpf: EbpfConfig,
@@ -51,6 +53,9 @@ pub struct ServerConfig {
     /// them must start with a PROXY protocol header; all others are direct clients.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Score and log as usual, but forward every request whatever its score.
+    #[serde(default)]
+    pub monitor_only: bool,
 }
 
 impl Default for ServerConfig {
@@ -63,6 +68,7 @@ impl Default for ServerConfig {
             tls_cert_path: None,
             tls_key_path: None,
             trusted_proxies: Vec::new(),
+            monitor_only: false,
         }
     }
 }
@@ -174,6 +180,14 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// Prometheus endpoint for operators.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricsConfig {
+    /// Internal address serving `/metrics` without authentication. Unset disables it.
+    pub listen_addr: Option<String>,
+}
+
 /// How attackers reach the out-of-band canary listeners. Without `public_url` and
 /// `dns_zone`, honey-tokens carry no callback address.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -187,6 +201,9 @@ pub struct CanaryConfig {
     pub dns_zone: Option<String>,
     /// A record returned for names in the zone.
     pub dns_answer: Option<Ipv4Addr>,
+    /// File remembering who received which honey-token across restarts. Unset keeps this in
+    /// memory only.
+    pub registry_path: Option<String>,
 }
 
 /// Plane 1 kernel fast path (Linux builds with `--features ebpf`).
@@ -241,5 +258,7 @@ mod tests {
         let config = DaedalusConfig::from_file(path).unwrap();
         assert_eq!(config.limits.max_connections, 20_000);
         assert!(config.server.tls_cert_path.is_none());
+        assert!(!config.server.monitor_only);
+        assert!(config.canary.registry_path.is_some());
     }
 }

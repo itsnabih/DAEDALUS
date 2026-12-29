@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daedalus_core::config::{LimitsConfig, ScoringConfig};
 use daedalus_core::scoring::{ScoringEngine, ThreatScoreState};
@@ -96,6 +96,17 @@ impl DetectionPipeline {
             signals: combined,
             action: self.scoring.select_action(&state, self.default_trickle_ms),
         }
+    }
+
+    /// Tracked actors per `DefenseMode`, in the order of its variants. Visits all of them.
+    pub fn actors_by_mode(&self) -> [u64; 4] {
+        let now = Instant::now();
+        let mut counts = [0; 4];
+        for (_, state) in &self.actor_scores {
+            let score = self.scoring.decayed_score(&state, now);
+            counts[self.scoring.classify_mode(score) as usize] += 1;
+        }
+        counts
     }
 
     /// Feed an upstream response head back into the stateful detectors.

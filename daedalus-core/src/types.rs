@@ -154,6 +154,31 @@ impl SignalVector {
         self.f_spoof_bot = self.f_spoof_bot.max(other.f_spoof_bot);
     }
 
+    /// Names of the signals in the order of [`Self::values`].
+    pub const NAMES: [&'static str; 8] = [
+        "ja4_mismatch",
+        "cadence",
+        "rmc",
+        "bola",
+        "fuzzer",
+        "headless",
+        "dom_trap",
+        "spoof_bot",
+    ];
+
+    pub fn values(&self) -> [f64; 8] {
+        [
+            self.f_ja4_mismatch,
+            self.f_cadence,
+            self.f_rmc,
+            self.f_bola,
+            self.f_fuzzer,
+            self.f_headless,
+            self.f_dom_trap,
+            self.f_spoof_bot,
+        ]
+    }
+
     pub fn has_hard_override(&self) -> bool {
         self.f_dom_trap > 0.0 || self.f_spoof_bot > 0.0
     }

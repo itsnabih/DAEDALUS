@@ -42,6 +42,11 @@ pub trait TelemetrySink: Send + Sync {
 
     fn emit_honey_token(&self, event: HoneyTokenEvent);
 
+    /// Events lost so far because they came faster than they could be stored.
+    fn dropped(&self) -> u64 {
+        0
+    }
+
     /// Wait until the events emitted so far are stored.
     async fn flush(&self) {}
 }
