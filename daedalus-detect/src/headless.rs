@@ -7,7 +7,7 @@ use daedalus_core::traits::DetectionEngine;
 use daedalus_core::types::{BodyFacts, RequestContext, SignalVector};
 
 use crate::actor_map::ActorMap;
-use crate::extract::hash64;
+use crate::extract::{hash64, is_static_asset};
 
 const MAX_LINKS: usize = 128;
 /// Client properties do not change between requests, so they are scored only this often;
@@ -107,7 +107,9 @@ impl DetectionEngine for HeadlessEngine {
     }
 
     fn observe_body(&self, ctx: &RequestContext, facts: &BodyFacts) {
-        if facts.link_hashes.is_empty() {
+        // Browsers do not render the error page they get for a missing icon or image, so they
+        // never fetch its beacon.
+        if facts.link_hashes.is_empty() || is_static_asset(&ctx.path) {
             return;
         }
         // Reloading the same page (e.g. an uptime monitor) is not following a link.
@@ -132,11 +134,23 @@ mod tests {
     use crate::test_util::request;
 
     fn page_with_links(engine: &HeadlessEngine) {
+        links_on(engine, "/");
+    }
+
+    fn links_on(engine: &HeadlessEngine, path: &str) {
         let facts = BodyFacts {
             link_hashes: ["/", "/a", "/b"].map(hash64).to_vec(),
             ..Default::default()
         };
-        engine.observe_body(&request("GET", "/"), &facts);
+        engine.observe_body(&request("GET", path), &facts);
+    }
+
+    #[tokio::test]
+    async fn error_page_for_a_missing_icon_is_not_a_page() {
+        let engine = HeadlessEngine::new(&LimitsConfig::default());
+        links_on(&engine, "/favicon.ico");
+        let next = engine.inspect_request(&request("GET", "/a")).await;
+        assert_eq!(next.f_headless, 0.0);
     }
 
     #[tokio::test]

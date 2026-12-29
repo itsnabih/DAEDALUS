@@ -4,7 +4,7 @@
 
 Kerangka kerja (*Cargo multi-crate workspace*) berbasis Rust untuk reverse proxy aktif & *deception gateway* 5-plane sesuai spesifikasi pada [daedalus_full_system_architecture_agent_implementation_blueprint.md](daedalus_full_system_architecture_agent_implementation_blueprint.md).
 
-Penjelasan teknis lengkap (algoritma, konfigurasi, deployment, hasil uji, keterbatasan): **[docs/PROJECT_DETAIL.md](docs/PROJECT_DETAIL.md)**.
+Mulai dari **[docs/PLAYBOOK.md](docs/PLAYBOOK.md)**: cara kerja dengan contoh dan gambar, pemasangan, operasi harian, dan runbook insiden. Referensi teknis lengkap (algoritma, konfigurasi, hasil uji, keterbatasan): **[docs/PROJECT_DETAIL.md](docs/PROJECT_DETAIL.md)**.
 
 ## Arsitektur 5-Plane & Peta Crate
 

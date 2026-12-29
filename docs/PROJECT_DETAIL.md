@@ -2,7 +2,7 @@
 
 Dokumen ini menjelaskan implementasi DAEDALUS sebagaimana adanya di kode: arsitektur, algoritma, format data, konstanta, konfigurasi, deployment, pengujian, dan keterbatasannya. Rancangan awal ada di [blueprint](../daedalus_full_system_architecture_agent_implementation_blueprint.md); bila keduanya berbeda, bagian [Penyimpangan dari blueprint](#18-penyimpangan-dari-blueprint) menjelaskan alasannya.
 
-**Pembaca:** engineer yang mengembangkan, meninjau, atau mengoperasikan DAEDALUS.
+**Pembaca:** engineer yang mengembangkan, meninjau, atau mengoperasikan DAEDALUS. Untuk belajar dari contoh dan untuk operasi harian, mulai dari [playbook](PLAYBOOK.md).
 
 ## Daftar isi
 
@@ -200,7 +200,7 @@ Kapabilitas yang dibutuhkan: `CAP_BPF`, `CAP_NET_ADMIN`, dan `CAP_PERFMON` (veri
 
 ### 7.1 TLS dan JA4
 
-TLS aktif bila `tls_cert_path` dan `tls_key_path` diisi keduanya; mengisi salah satu adalah error konfigurasi. ALPN menawarkan `h2` dan `http/1.1`. JA4 mengikuti spesifikasi FoxIO, contoh `t13d1516h2_<cipher>_<ekstensi>`: nilai GREASE dibuang, ClientHello yang terpecah menjadi beberapa record disusun ulang, dan buffer dibatasi 64 KiB. ClientHello yang rusak menghasilkan JA4 kosong dan ditolak oleh rustls.
+TLS aktif bila `tls_cert_path` dan `tls_key_path` diisi keduanya; mengisi salah satu adalah error konfigurasi. ALPN menawarkan `h2` dan `http/1.1`. JA4 mengikuti spesifikasi FoxIO, contoh `t13d1516h2_<cipher>_<ekstensi>`: nilai GREASE dibuang, ClientHello yang terpecah menjadi beberapa record disusun ulang, dan buffer dibatasi 64 KiB. Satu penyimpangan disengaja: ekstensi `pre_shared_key` dan `early_data` diabaikan, supaya pengunjung yang melanjutkan sesi TLS tidak dianggap aktor baru. ClientHello yang rusak menghasilkan JA4 kosong dan ditolak oleh rustls.
 
 Kedua berkas diperiksa setiap menit, dan sertifikat baru dipakai untuk koneksi berikutnya tanpa restart. Bila sertifikat dan kunci belum cocok, yang lama tetap dipakai dan ada peringatan di log. Di container, mount **direktorinya**, bukan berkasnya: mount berkas tunggal tetap menunjuk ke isi lama setelah berkas diganti. User `daedalus` harus boleh membaca berkas yang baru.
 
@@ -328,7 +328,7 @@ Suburutan, bukan deret berurutan, dipakai karena worker paralel mengacak urutan 
 
 **`headless`** menggabungkan tiga hal:
 
-- mengikuti tautan dari halaman ber-beacon tanpa pernah memuat beacon → `f_headless`;
+- mengikuti tautan dari halaman ber-beacon tanpa pernah memuat beacon → `f_headless` (halaman error untuk aset statis yang hilang tidak dihitung);
 - mengunjungi honey-link, path terlarang, atau URL labirin → `f_dom_trap`, kecuali `Sec-Fetch-Site: cross-site`, supaya situs lain tidak bisa menjebak pengunjung kita;
 - ketidakcocokan transport, dinilai paling sering tiap 10 menit → `f_ja4_mismatch`: `Windows NT` dengan TTL ≤ 64, atau `Chrome/` di atas TLS tanpa TLS 1.3, tanpa h2, atau tanpa header `Sec-Fetch-Mode`. `HeadlessChrome` yang mengaku terus terang menghasilkan `f_headless`.
 
@@ -772,7 +772,7 @@ Diukur 29 Desember 2026 di satu laptop (8 CPU logis, 16 GB) dengan WSL2, kernel 
 
 | Uji | Target | Hasil |
 | --- | --- | --- |
-| Unit dan end-to-end | Semua lolos | 103 di Windows; Linux dijalankan di CI |
+| Unit dan end-to-end | Semua lolos | 105 di Windows, 106 di Linux |
 | Laju pengunjung (240 detik) | ≥ 10.000 req/detik | 10.476 req/detik |
 | Request pengunjung gagal atau salah tuduh | 0 | 0 |
 | Latensi halaman saat beban, p50 / p99 | – | 0,9 ms / 3,7 ms |
@@ -785,7 +785,7 @@ Diukur 29 Desember 2026 di satu laptop (8 CPU logis, 16 GB) dengan WSL2, kernel 
 | `ffuf -ac` lewat proxy | Kalibrasi gagal | 110 hasil palsu dari 150 kata |
 | RSS dengan 300 crawler | < 50 MB | 39 MB |
 
-Tiga baris terakhir diukur pada Phase 4. Setelah mode pantau, metrik, dan registri ditambahkan, tambahan latensi p99 HTML di WSL berkisar 1,6–4,4 ms dalam empat putaran, dua di antaranya di atas 2 ms. Versi sebelumnya, diuji bergantian di mesin yang sama, mencatat 1,2–1,8 ms dalam tiga putaran dengan p50 setara. Ukur ulang di server sungguhan sebelum mengandalkan angka ini. Tambahan latensi untuk respons polos dekat dengan batas 2 ms di WSL; di Windows pada mesin yang sama hasilnya 0,6–0,7 ms.
+Tiga baris terakhir diukur pada Phase 4. Setelah mode pantau, metrik, dan registri ditambahkan, tambahan latensi p99 HTML di WSL berkisar 1,6–4,4 ms dalam empat putaran, dua di antaranya di atas 2 ms. Versi sebelumnya, diuji bergantian di mesin yang sama, mencatat 1,2–1,8 ms dalam tiga putaran dengan p50 setara. Dengan konsol admin aktif dan terus dibuka, empat putaran mencatat p99 HTML 1,7–2,1 ms dan p50 0,7–0,9 ms; versi tanpa konsol yang diuji bergantian mencatat 1,9–2,5 ms dan 1,1–1,2 ms (dua putaran lengkap), jadi konsol tidak menambah latensi yang terukur. Uji beban 40 detik dengan konsol aktif: 10.502 req/detik, 0 gagal, 0 salah tuduh, RSS 55 MB. Ukur ulang di server sungguhan sebelum mengandalkan angka ini. Tambahan latensi untuk respons polos dekat dengan batas 2 ms di WSL; di Windows pada mesin yang sama hasilnya 0,6–0,7 ms.
 
 Yang juga dijalankan sungguhan: image container dengan semua pembatasannya (mode biasa dan mode eBPF), unit systemd dengan eBPF sebagai user nonroot, dan `egress.nft`. Container diuji dengan Podman, bukan Docker.
 
@@ -832,7 +832,8 @@ Pemakaian memori mengikuti jumlah aktor aktif, bukan jumlah request. Sebagian be
 8. **Hanya gzip dan identity** yang diinstrumentasi. Backend yang tetap mengirim Brotli tidak mendapat tripwire.
 9. **Sekitar belasan jawaban asli** masih diterima scanner sebelum terdeteksi.
 10. **Pengguna tanpa JavaScript atau cookie** tidak bisa melewati zona PoW dan harus menunggu skornya turun.
-11. **Log memuat alamat IP dan user agent.** Sesuaikan masa simpan dengan aturan privasi yang berlaku.
+11. **Aktor yang diam dapat keluar dari labirin.** Dari skor 0,85 cukup 1,4 menit, dan respons labirin yang lambat ikut menghabiskan waktu itu. Operator dapat menahannya lewat konsol, atau menurunkan `decay_lambda`.
+12. **Log memuat alamat IP dan user agent.** Sesuaikan masa simpan dengan aturan privasi yang berlaku.
 
 ## 20. Panduan pengembangan lanjutan
 

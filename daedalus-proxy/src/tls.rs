@@ -258,7 +258,14 @@ fn hex_list(values: &[u16]) -> String {
     parts.join(",")
 }
 
+/// Extensions that a client adds only when it resumes a session: `pre_shared_key` and
+/// `early_data`.
+const RESUMPTION: [u16; 2] = [0x0029, 0x002a];
+
 /// JA4 TLS client fingerprint of a ClientHello body (FoxIO specification).
+///
+/// Deviates in one point: a resumed session yields the fingerprint of the client's first
+/// connection. Otherwise every returning visitor would become a second, unknown actor.
 fn ja4(body: &[u8]) -> Option<String> {
     let mut r = Reader(body);
     let mut version = r.u16()?;
@@ -280,7 +287,7 @@ fn ja4(body: &[u8]) -> Option<String> {
             let kind = exts.u16()?;
             let len = exts.u16()?;
             let data = exts.take(len.into())?;
-            if is_grease(kind) {
+            if is_grease(kind) || RESUMPTION.contains(&kind) {
                 continue;
             }
             extensions.push(kind);
@@ -377,6 +384,10 @@ mod tests {
 
     /// Chrome example from the FoxIO JA4 specification, with GREASE added.
     fn chrome_hello() -> Vec<u8> {
+        chrome_hello_with(&[])
+    }
+
+    fn chrome_hello_with(extra: &[u16]) -> Vec<u8> {
         let ciphers = be(&[
             0x1a1a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
             0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
@@ -385,10 +396,11 @@ mod tests {
             0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
         ]);
         let mut exts = Vec::new();
-        for kind in [
+        let usual = [
             0x2a2au16, 0x001b, 0x0000, 0x0033, 0x0010, 0x4469, 0x0017, 0x002d, 0x000d, 0x0005,
             0x0023, 0x0012, 0x002b, 0xff01, 0x000b, 0x000a, 0x0015,
-        ] {
+        ];
+        for kind in usual.iter().chain(extra).copied() {
             let data = match kind {
                 0x0010 => with_len(b"\x02h2\x08http/1.1"),
                 0x000d => with_len(&sigs),
@@ -413,6 +425,11 @@ mod tests {
             ja4(&chrome_hello()).unwrap(),
             "t13d1516h2_8daaf6152771_e5627efa2ab1"
         );
+    }
+
+    #[test]
+    fn resuming_a_session_keeps_the_identity() {
+        assert_eq!(ja4(&chrome_hello_with(&RESUMPTION)), ja4(&chrome_hello()));
     }
 
     #[test]

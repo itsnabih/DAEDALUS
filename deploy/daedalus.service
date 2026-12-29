@@ -2,6 +2,7 @@
 #   useradd --system --no-create-home daedalus
 #   install -m755 target/release/daedalus /usr/local/bin/
 #   install -m640 -g daedalus config/daedalus.toml .env /etc/daedalus/
+#   Remove DAEDALUS_CONFIG from /etc/daedalus/.env: it would override the path below.
 [Unit]
 Description=DAEDALUS active defense gateway
 Wants=network-online.target
