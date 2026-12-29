@@ -403,8 +403,10 @@ dependencies = [
  "hyper-util",
  "ip_network",
  "ip_network_table",
+ "libc",
  "lol_html",
  "moka",
+ "rand",
  "rcgen",
  "rustls",
  "serde",
@@ -420,6 +422,7 @@ dependencies = [
 name = "daedalus-telemetry"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "chrono",
  "daedalus-core",

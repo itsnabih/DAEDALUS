@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +9,7 @@ use chrono::Utc;
 use daedalus_core::error::{DaedalusError, Result};
 use daedalus_core::events::{EventSeverity, TtpEvent};
 use daedalus_core::types::{
-    DefenseAction, DefenseMode, LabyrinthResponse, RequestContext, ResponseSummary,
+    DefenseAction, DefenseMode, LabyrinthResponse, RequestContext, ResponseSummary, TcpMeta,
 };
 use daedalus_labyrinth::wasm_pow::CLEARANCE_PATH;
 use futures_util::StreamExt;
@@ -20,10 +22,11 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use crate::ebpf_bridge;
 use crate::fingerprint::FingerprintExtractor;
 use crate::html_injector::{is_issued_beacon, issue_token, merge_robots_txt};
 use crate::response_tap;
@@ -41,6 +44,8 @@ const MAX_INSPECTED_BODY: usize = 64 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SOLUTION: usize = 512;
 const MAX_ROBOTS_TXT: usize = 512 * 1024;
+/// Time open requests get to finish on shutdown; container runtimes kill after 10 s.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 const H2_KEEP_ALIVE: Duration = Duration::from_secs(30);
 
 /// Plane 2 ingress server orchestrating the full 5-plane pipeline per request:
@@ -49,6 +54,8 @@ pub struct IngressServer {
     state: Arc<AppState>,
     upstream: Arc<UpstreamProxy>,
     tls: Option<TlsAcceptor>,
+    /// Tells connections to finish; each one holds a receiver until it is closed.
+    closing: watch::Sender<bool>,
 }
 
 impl IngressServer {
@@ -71,10 +78,12 @@ impl IngressServer {
             state,
             upstream,
             tls,
+            closing: watch::Sender::new(false),
         })
     }
 
-    pub async fn run(self) -> Result<()> {
+    /// Serve on the configured address until `shutdown` completes.
+    pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let server = &self.state.config.server;
         let addr: SocketAddr = server.listen_addr.parse().map_err(|err| {
             DaedalusError::Config(format!(
@@ -84,14 +93,31 @@ impl IngressServer {
         })?;
         let listener = TcpListener::bind(addr).await?;
         tracing::info!(%addr, upstream = %server.upstream_addr, tls = self.tls.is_some(), "DAEDALUS ingress listener started");
-        self.serve(listener).await
+        self.serve(listener, shutdown).await;
+        Ok(())
     }
 
-    /// Accept connections from an already bound listener.
-    pub async fn serve(self, listener: TcpListener) -> Result<()> {
-        let slots = Arc::new(Semaphore::new(self.state.config.limits.max_connections));
+    /// Accept connections from an already bound listener until `shutdown` completes, then
+    /// let open requests finish.
+    pub async fn serve(self, listener: TcpListener, shutdown: impl Future<Output = ()>) {
+        ebpf_bridge::enable_saved_syn(&listener);
         let server = Arc::new(self);
+        tokio::select! {
+            () = Arc::clone(&server).accept(listener) => {}
+            () = shutdown => {}
+        }
+        tracing::info!("shutting down");
+        server.closing.send_replace(true);
+        if timeout(DRAIN_TIMEOUT, server.closing.closed())
+            .await
+            .is_err()
+        {
+            tracing::warn!("closing connections that are still busy");
+        }
+    }
 
+    async fn accept(self: Arc<Self>, listener: TcpListener) {
+        let slots = Arc::new(Semaphore::new(self.state.config.limits.max_connections));
         loop {
             let permit = Arc::clone(&slots)
                 .acquire_owned()
@@ -106,14 +132,16 @@ impl IngressServer {
                     continue;
                 }
             };
+            let tcp_meta = self.state.tcp_meta.lookup(peer_addr);
+            let tcp_meta = tcp_meta.or_else(|| ebpf_bridge::saved_syn(&stream));
             let conn = ConnectionInfo {
                 client_ip: peer_addr.ip().to_canonical(),
-                is_tls: server.tls.is_some(),
+                is_tls: self.tls.is_some(),
                 permit: Arc::new(permit),
             };
-            let server = Arc::clone(&server);
+            let server = Arc::clone(&self);
             tokio::spawn(async move {
-                if let Err(err) = server.serve_connection(stream, conn).await {
+                if let Err(err) = server.serve_connection(stream, conn, tcp_meta).await {
                     tracing::debug!(error = %err, "ingress connection closed");
                 }
             });
@@ -124,17 +152,18 @@ impl IngressServer {
         &self,
         stream: TcpStream,
         conn: ConnectionInfo,
+        tcp_meta: Option<TcpMeta>,
     ) -> std::result::Result<(), BoxError> {
         stream.set_nodelay(true)?;
         let Some(acceptor) = &self.tls else {
-            return self.serve_http(stream, conn, None).await;
+            return self.serve_http(stream, conn, None, tcp_meta).await;
         };
         let (stream, ja4) = timeout(HANDSHAKE_TIMEOUT, async {
             let (stream, ja4) = tls::sniff_ja4(stream).await?;
             Ok::<_, std::io::Error>((acceptor.accept(stream).await?, ja4))
         })
         .await??;
-        self.serve_http(stream, conn, ja4).await
+        self.serve_http(stream, conn, ja4, tcp_meta).await
     }
 
     async fn serve_http<S>(
@@ -142,42 +171,65 @@ impl IngressServer {
         stream: S,
         conn: ConnectionInfo,
         ja4: Option<String>,
+        tcp_meta: Option<TcpMeta>,
     ) -> std::result::Result<(), BoxError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (stream, is_h2) = timeout(HANDSHAKE_TIMEOUT, tls::sniff_http2(stream)).await??;
+        let mut closing = self.closing.subscribe();
+        let (stream, is_h2) = tokio::select! {
+            sniffed = timeout(HANDSHAKE_TIMEOUT, tls::sniff_http2(stream)) => sniffed??,
+            // Nothing was requested yet.
+            () = closed(&mut closing) => return Ok(()),
+        };
         let io = TokioIo::new(stream);
         let state = Arc::clone(&self.state);
         let upstream = Arc::clone(&self.upstream);
         let svc = service_fn(move |req: Request<Incoming>| {
             let (state, upstream) = (Arc::clone(&state), Arc::clone(&upstream));
             let (conn, ja4) = (conn.clone(), ja4.clone());
-            async move { handle_request(req, conn, ja4, state, upstream).await }
+            async move { handle_request(req, conn, ja4, tcp_meta, state, upstream).await }
         });
 
+        // hyper-util's GracefulShutdown does not support connections with upgrades.
+        macro_rules! drive {
+            ($conn:expr) => {{
+                let mut conn = pin!($conn);
+                tokio::select! {
+                    done = conn.as_mut() => done?,
+                    () = closed(&mut closing) => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await?;
+                    }
+                }
+            }};
+        }
         if is_h2 {
-            http2::Builder::new(TokioExecutor::new())
+            drive!(http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
                 .keep_alive_interval(H2_KEEP_ALIVE)
-                .serve_connection(io, svc)
-                .await?;
+                .serve_connection(io, svc));
         } else {
-            http1::Builder::new()
+            drive!(http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
                 .serve_connection(io, svc)
-                .with_upgrades()
-                .await?;
+                .with_upgrades());
         }
         Ok(())
     }
+}
+
+/// Completes once the server is shutting down.
+async fn closed(closing: &mut watch::Receiver<bool>) {
+    let _ = closing.wait_for(|closing| *closing).await;
 }
 
 async fn handle_request(
     req: Request<Incoming>,
     conn: ConnectionInfo,
     ja4: Option<String>,
+    tcp_meta: Option<TcpMeta>,
     state: Arc<AppState>,
     upstream: Arc<UpstreamProxy>,
 ) -> std::result::Result<Response<ProxyBody>, std::convert::Infallible> {
@@ -203,7 +255,6 @@ async fn handle_request(
         .map(ToOwned::to_owned);
 
     let bypass_authenticated = state.bypass.is_authorized(&headers);
-    let tcp_meta = state.tcp_meta.lookup(conn.client_ip);
     let actor_id = FingerprintExtractor::build_actor_id(conn.client_ip, ja4, &headers, None);
     let ja4h = FingerprintExtractor::compute_ja4h(req.method().as_str(), req.version(), &headers);
 
@@ -338,6 +389,7 @@ async fn handle_request(
         actor_key: ctx.actor_id.canonical_key(),
         client_ip: ctx.client_ip.to_string(),
         ja4h,
+        tcp: ctx.tcp_meta,
         user_agent: ctx.user_agent.clone(),
         method: ctx.method.clone(),
         path: ctx.path.clone(),

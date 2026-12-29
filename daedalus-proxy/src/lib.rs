@@ -79,7 +79,7 @@ impl AppState {
             honey,
             telemetry,
             bot_verifier: Arc::new(VerifiedBotChecker::new(&config.verified_bots)),
-            tcp_meta: ebpf_bridge::default_provider(),
+            tcp_meta: ebpf_bridge::provider(&config),
             mimicry,
             bypass: BypassValidator::new(Arc::clone(&crypto), config.hardening.clone()),
             crypto,

@@ -73,6 +73,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Optional eBPF user-space loader (enabled via feature flag on Linux)
 aya = "0.13"
+libc = "0.2"
 
 # The wasm interpreter used by the PoW tests is painfully slow without optimizations.
 [profile.dev.package.wasmi]

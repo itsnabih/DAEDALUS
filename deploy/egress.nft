@@ -1,0 +1,21 @@
+#!/usr/sbin/nft -f
+# Egress isolation for the `daedalus` user: replies to clients, the backend and the DNS
+# resolver are allowed, everything else is rejected. Adjust the addresses, then load with
+#   nft -f deploy/egress.nft
+define UPSTREAM = 127.0.0.1
+define UPSTREAM_PORT = 8080
+define RESOLVER = { 127.0.0.53 }
+
+table inet daedalus_egress
+delete table inet daedalus_egress
+table inet daedalus_egress {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid != "daedalus" accept
+        ct state established,related accept
+        ip daddr $UPSTREAM tcp dport $UPSTREAM_PORT accept
+        ip daddr $RESOLVER meta l4proto { tcp, udp } th dport 53 accept
+        # ip daddr 192.0.2.10 tcp dport 4318 accept    # OTLP collector
+        counter reject with icmpx admin-prohibited
+    }
+}

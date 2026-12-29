@@ -1,0 +1,42 @@
+# Hardened example: docker compose -f deploy/docker-compose.yml up --build
+# Expects ../.env (DAEDALUS_HMAC_SECRET) and ../config/daedalus.toml with
+# upstream_addr = "http://app:8080".
+services:
+  daedalus:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    env_file: ../.env
+    environment:
+      DAEDALUS_CONFIG: /app/config/daedalus.toml
+      RUST_LOG: info
+    ports:
+      - "8443:8443"
+      - "9090:9090" # canary listener; ideally reached through an unrelated domain
+    volumes:
+      - ../config/daedalus.toml:/app/config/daedalus.toml:ro
+      - logs:/var/log/daedalus
+    networks: [edge, backend]
+    user: nonroot
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp.json
+    ulimits:
+      nofile: 65536
+    mem_limit: 512m
+    pids_limit: 256
+    restart: unless-stopped
+
+  app: # replace with the real backend
+    image: nginxinc/nginx-unprivileged:stable-alpine
+    networks: [backend]
+
+networks:
+  edge:
+  backend:
+    internal: true # the backend is reachable through DAEDALUS only and has no egress
+
+volumes:
+  logs:

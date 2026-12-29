@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use daedalus_core::config::DaedalusConfig;
@@ -7,6 +8,8 @@ use daedalus_proxy::ingress::IngressServer;
 use daedalus_proxy::AppState;
 use daedalus_telemetry::CanaryCatcherServer;
 use tracing_subscriber::EnvFilter;
+
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -44,5 +47,25 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    ingress.run().await.context("ingress server exited")
+    ingress
+        .run(shutdown_signal())
+        .await
+        .context("ingress server exited")?;
+    let _ = tokio::time::timeout(FLUSH_TIMEOUT, state.telemetry.flush()).await;
+    Ok(())
+}
+
+/// Completes on Ctrl-C or, on Unix, SIGTERM (which PID 1 in a container must handle itself).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }

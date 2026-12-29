@@ -1,4 +1,4 @@
-//! End-to-end checks of the Phase 1 transparent proxy against a dummy upstream.
+//! End-to-end checks of the proxy against a dummy upstream.
 
 use std::convert::Infallible;
 use std::io::{Read, Write};
@@ -35,6 +35,10 @@ async fn upstream(mut req: Request<Incoming>) -> Result<Response<Body>, Infallib
         .header("server", "dummy/1.0")
         .header("x-backend", "1");
     Ok(match req.uri().path() {
+        "/pause" => {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            builder.body(Full::from("done").boxed())
+        }
         "/fast" => builder.body(Full::from("ok").boxed()),
         "/echo" => {
             let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -179,7 +183,7 @@ async fn start_custom_proxy(
     let server = IngressServer::new(Arc::clone(&state)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(server.serve(listener));
+    tokio::spawn(server.serve(listener, std::future::pending()));
     Proxy {
         addr,
         state,
@@ -742,6 +746,41 @@ async fn telemetry_reaches_an_otlp_collector() {
 }
 
 /// Phase 1 acceptance: added latency below 2 ms.
+#[tokio::test]
+async fn shutdown_finishes_open_requests() {
+    let dir = TempDir::new();
+    let mut config = DaedalusConfig::default();
+    config.server.upstream_addr = format!("http://{}", start_upstream().await);
+    config.telemetry.jsonl_path = dir.file("events.jsonl");
+    let state = Arc::new(AppState::from_config(config, CryptoContext::new(vec![7; 32])).await);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = IngressServer::new(Arc::clone(&state)).unwrap();
+    let server = tokio::spawn(server.serve(listener, async { stopped.await.unwrap() }));
+
+    let get = |path: &str, h2| {
+        let uri = format!("http://{addr}{path}").parse().unwrap();
+        let client = client(h2);
+        async move { (text(client.get(uri).await.unwrap()).await, client) }
+    };
+    // Idle connections, with and without a request so far, must not delay the shutdown.
+    let _idle = get("/fast", false).await;
+    let _silent = TcpStream::connect(addr).await.unwrap();
+    let busy = [false, true].map(|h2| tokio::spawn(get("/pause", h2)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.send(()).unwrap();
+    for request in busy {
+        assert_eq!(request.await.unwrap().0, "done");
+    }
+    let finished = tokio::time::timeout(Duration::from_secs(2), server).await;
+    finished.expect("server must stop").unwrap();
+
+    state.telemetry.flush().await;
+    let log = std::fs::read_to_string(dir.file("events.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 3);
+}
+
 /// Run with `cargo test --release -p daedalus-proxy -- --ignored`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "timing-sensitive; run in release mode"]

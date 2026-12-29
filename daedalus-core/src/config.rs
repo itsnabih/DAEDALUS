@@ -18,6 +18,8 @@ pub struct DaedalusConfig {
     #[serde(default)]
     pub canary: CanaryConfig,
     #[serde(default)]
+    pub ebpf: EbpfConfig,
+    #[serde(default)]
     pub hardening: HardeningConfig,
 }
 
@@ -180,6 +182,25 @@ pub struct CanaryConfig {
     pub dns_zone: Option<String>,
     /// A record returned for names in the zone.
     pub dns_answer: Option<Ipv4Addr>,
+}
+
+/// Plane 1 kernel fast path (Linux builds with `--features ebpf`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EbpfConfig {
+    /// Ingress interface to attach the XDP program to. Unset disables Plane 1.
+    pub interface: Option<String>,
+    /// SYNs per second one IPv4 address or IPv6 /64 may send to the proxy; 0 = unlimited.
+    pub syn_rate_per_ip: u32,
+}
+
+impl Default for EbpfConfig {
+    fn default() -> Self {
+        Self {
+            interface: None,
+            syn_rate_per_ip: 1000,
+        }
+    }
 }
 
 /// Hardening & anti-fingerprinting guardrails (Blueprint §8).

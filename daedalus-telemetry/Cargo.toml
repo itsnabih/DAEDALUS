@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Plane 5 non-blocking JSONL/OTel telemetry logger and OOB canary attribution listener."
 
 [dependencies]
+async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 daedalus-core.workspace = true

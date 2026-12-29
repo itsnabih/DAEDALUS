@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Phase 5 multi-stage container build (user-space proxy without eBPF).
+# Multi-stage container build. The eBPF fast path is included but stays inactive unless
+# `[ebpf] interface` is configured (see README for the privileges it needs).
 FROM rust:1.89-bookworm AS builder
 WORKDIR /app
 
@@ -21,15 +22,20 @@ COPY daedalus-labyrinth/src daedalus-labyrinth/src
 COPY daedalus-labyrinth/assets daedalus-labyrinth/assets
 COPY daedalus-telemetry/src daedalus-telemetry/src
 COPY daedalus-proxy/src daedalus-proxy/src
+COPY daedalus-proxy/assets daedalus-proxy/assets
 COPY config config
 
-RUN cargo build --locked --release --bin daedalus
+RUN cargo build --locked --release -p daedalus-proxy --features ebpf --bin daedalus
+RUN install -d -m 775 /logs/daedalus
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 WORKDIR /app
 
 COPY --from=builder /app/target/release/daedalus /usr/local/bin/daedalus
 COPY --from=builder /app/config/daedalus.example.toml /app/config/daedalus.toml
+# Volumes mounted here inherit the ownership: writable for the unprivileged user, and through
+# the group for root without CAP_DAC_OVERRIDE (eBPF mode).
+COPY --from=builder --chown=nonroot:root /logs/ /var/log/
 
 ENV DAEDALUS_CONFIG=/app/config/daedalus.toml
 EXPOSE 8443 9090

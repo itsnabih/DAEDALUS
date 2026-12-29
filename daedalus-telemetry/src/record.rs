@@ -34,6 +34,13 @@ impl From<Event> for Record {
                     "daedalus": {
                         "actor": e.actor_key,
                         "ja4h": e.ja4h,
+                        "tcp": e.tcp.map(|tcp| json!({
+                            "ttl": tcp.ip_ttl,
+                            "window": tcp.tcp_window,
+                            // As text: JSON readers commonly round 64-bit numbers.
+                            "options_hash": format!("{:016x}", tcp.tcp_syn_options_hash),
+                            "from_ebpf": tcp.from_ebpf,
+                        })),
                         "mode": e.mode,
                         "score": e.score,
                         "signals": e.signals,

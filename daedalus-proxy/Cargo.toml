@@ -16,18 +16,16 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Linux-only Plane 1 eBPF map reader integration.
+# Plane 1 XDP loader and map reader. Has no effect outside Linux.
 ebpf = ["dep:aya", "daedalus-ebpf-common/user"]
 
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-aya = { workspace = true, optional = true }
 bytes.workspace = true
 chrono.workspace = true
 daedalus-core.workspace = true
 daedalus-detect.workspace = true
-daedalus-ebpf-common.workspace = true
 daedalus-labyrinth.workspace = true
 daedalus-telemetry.workspace = true
 dotenvy.workspace = true
@@ -51,5 +49,11 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = { workspace = true, optional = true }
+daedalus-ebpf-common.workspace = true
+libc.workspace = true
+
 [dev-dependencies]
+rand.workspace = true
 rcgen = "0.13"

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{DefenseAction, DefenseMode, LabyrinthProfile, SignalVector};
+use crate::types::{DefenseAction, DefenseMode, LabyrinthProfile, SignalVector, TcpMeta};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventSeverity {
@@ -20,6 +20,7 @@ pub struct TtpEvent {
     pub actor_key: String,
     pub client_ip: String,
     pub ja4h: String,
+    pub tcp: Option<TcpMeta>,
     pub user_agent: Option<String>,
     pub method: String,
     pub path: String,

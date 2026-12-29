@@ -45,6 +45,11 @@ otlp_endpoint = "" # Optional OTLP/HTTP collector: "http://127.0.0.1:4318"
 # dns_zone = "t.example.net"                     # NS record must point to this host
 # dns_answer = "192.0.2.10"
 
+# Optional: drop SYN floods in the kernel (Linux, `--features ebpf`, CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN).
+[ebpf]
+# interface = "eth0"      # the interface facing the clients
+syn_rate_per_ip = 1000    # per IPv4 address or IPv6 /64; 0 = unlimited
+
 [hardening]
 enable_backend_mimicry = true
 mimicry_probe_count = 3

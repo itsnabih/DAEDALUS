@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use async_trait::async_trait;
 
@@ -34,17 +34,22 @@ pub trait LabyrinthGenerator: Send + Sync {
 }
 
 /// Plane 5 extension point for telemetry sinks. Called on the hot path: must not block.
+#[async_trait]
 pub trait TelemetrySink: Send + Sync {
     fn emit_ttp(&self, event: TtpEvent);
 
     fn emit_canary_hit(&self, event: CanaryHitEvent);
 
     fn emit_honey_token(&self, event: HoneyTokenEvent);
+
+    /// Wait until the events emitted so far are stored.
+    async fn flush(&self) {}
 }
 
 /// Plane 1 bridge implemented by the Linux eBPF map reader or a cross-platform fallback.
 pub trait TcpMetaProvider: Send + Sync {
-    fn lookup(&self, ip: IpAddr) -> Option<TcpMeta>;
+    /// SYN metadata of the connection opened from `peer`.
+    fn lookup(&self, peer: SocketAddr) -> Option<TcpMeta>;
 }
 
 /// Plane 2 verified-crawler checker (ASN CIDR trie + async FCrDNS).
