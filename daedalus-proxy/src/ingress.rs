@@ -29,6 +29,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::ebpf_bridge;
 use crate::fingerprint::FingerprintExtractor;
 use crate::html_injector::{is_issued_beacon, issue_token, merge_robots_txt};
+use crate::proxy_protocol::{self, TrustedProxies};
 use crate::response_tap;
 use crate::tls;
 use crate::upstream::{full_body, BodyError, ConnectionInfo, ProxyBody, UpstreamProxy};
@@ -54,6 +55,7 @@ pub struct IngressServer {
     state: Arc<AppState>,
     upstream: Arc<UpstreamProxy>,
     tls: Option<TlsAcceptor>,
+    trusted_proxies: TrustedProxies,
     /// Tells connections to finish; each one holds a receiver until it is closed.
     closing: watch::Sender<bool>,
 }
@@ -74,10 +76,12 @@ impl IngressServer {
                 ))
             }
         };
+        let trusted_proxies = TrustedProxies::parse(&server.trusted_proxies)?;
         Ok(Self {
             state,
             upstream,
             tls,
+            trusted_proxies,
             closing: watch::Sender::new(false),
         })
     }
@@ -132,8 +136,6 @@ impl IngressServer {
                     continue;
                 }
             };
-            let tcp_meta = self.state.tcp_meta.lookup(peer_addr);
-            let tcp_meta = tcp_meta.or_else(|| ebpf_bridge::saved_syn(&stream));
             let conn = ConnectionInfo {
                 client_ip: peer_addr.ip().to_canonical(),
                 is_tls: self.tls.is_some(),
@@ -141,7 +143,7 @@ impl IngressServer {
             };
             let server = Arc::clone(&self);
             tokio::spawn(async move {
-                if let Err(err) = server.serve_connection(stream, conn, tcp_meta).await {
+                if let Err(err) = server.serve_connection(stream, peer_addr, conn).await {
                     tracing::debug!(error = %err, "ingress connection closed");
                 }
             });
@@ -151,10 +153,36 @@ impl IngressServer {
     async fn serve_connection(
         &self,
         stream: TcpStream,
-        conn: ConnectionInfo,
-        tcp_meta: Option<TcpMeta>,
+        peer: SocketAddr,
+        mut conn: ConnectionInfo,
     ) -> std::result::Result<(), BoxError> {
         stream.set_nodelay(true)?;
+        if !self.trusted_proxies.contains(peer.ip()) {
+            let tcp_meta = self.state.tcp_meta.lookup(peer);
+            let tcp_meta = tcp_meta.or_else(|| ebpf_bridge::saved_syn(&stream));
+            return self.serve_transport(stream, conn, tcp_meta).await;
+        }
+        let header = timeout(HANDSHAKE_TIMEOUT, proxy_protocol::read_header(stream)).await;
+        let (stream, client) = header
+            .map_err(BoxError::from)
+            .and_then(|header| header.map_err(BoxError::from))
+            .inspect_err(|err| tracing::warn!(%peer, error = %err, "no client address"))?;
+        if let Some(client) = client {
+            conn.client_ip = client.ip().to_canonical();
+        }
+        // The SYN came from the proxy and says nothing about the client.
+        self.serve_transport(stream, conn, None).await
+    }
+
+    async fn serve_transport<S>(
+        &self,
+        stream: S,
+        conn: ConnectionInfo,
+        tcp_meta: Option<TcpMeta>,
+    ) -> std::result::Result<(), BoxError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let Some(acceptor) = &self.tls else {
             return self.serve_http(stream, conn, None, tcp_meta).await;
         };

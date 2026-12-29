@@ -47,6 +47,10 @@ pub struct ServerConfig {
     pub tls_cert_path: Option<String>,
     #[serde(default)]
     pub tls_key_path: Option<String>,
+    /// Load balancers (CIDR ranges or addresses) in front of `listen_addr`. Connections from
+    /// them must start with a PROXY protocol header; all others are direct clients.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -58,6 +62,7 @@ impl Default for ServerConfig {
             secret_key_env: "DAEDALUS_HMAC_SECRET".to_string(),
             tls_cert_path: None,
             tls_key_path: None,
+            trusted_proxies: Vec::new(),
         }
     }
 }

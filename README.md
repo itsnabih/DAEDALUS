@@ -84,7 +84,7 @@ cargo test --release -p daedalus-proxy --test stress -- --ignored --nocapture
 | `deploy/seccomp.json` | Daftar izin syscall untuk container |
 | `deploy/egress.nft` | Membatasi koneksi keluar ke backend dan DNS |
 
-Jangan memasang CDN atau load balancer L7 di depan DAEDALUS: semua pengunjung akan terlihat sebagai satu alamat.
+Load balancer TCP di depan DAEDALUS harus mengirim PROXY protocol dan alamatnya didaftarkan di `trusted_proxies` ([detail](docs/PROJECT_DETAIL.md#77-proxy-protocol)). CDN dan load balancer yang hanya mengirim alamat klien lewat header HTTP belum didukung: semua pengunjung akan terlihat sebagai satu alamat.
 
 ### Rebuild Modul PoW WebAssembly
 

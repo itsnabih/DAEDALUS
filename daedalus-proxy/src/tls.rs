@@ -43,6 +43,12 @@ pub struct PrefixedStream<S> {
     inner: S,
 }
 
+impl<S> PrefixedStream<S> {
+    pub fn new(prefix: Bytes, inner: S) -> Self {
+        Self { prefix, inner }
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,

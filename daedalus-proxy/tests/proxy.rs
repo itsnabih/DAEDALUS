@@ -746,6 +746,57 @@ async fn telemetry_reaches_an_otlp_collector() {
 }
 
 /// Phase 1 acceptance: added latency below 2 ms.
+/// Send `header` and one request on a raw connection; returns the whole response.
+async fn raw_get(addr: SocketAddr, header: &[u8], path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n");
+    let message = [header, request.as_bytes()].concat();
+    let mut response = Vec::new();
+    // Rejected connections may be reset before everything is written or read.
+    let _ = stream.write_all(&message).await;
+    let _ = stream.read_to_end(&mut response).await;
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+#[tokio::test]
+async fn clients_behind_a_trusted_proxy_are_told_apart() {
+    let upstream = start_upstream().await;
+    let trust = |c: &mut DaedalusConfig| c.server.trusted_proxies = vec!["127.0.0.1".into()];
+    let proxy = start_custom_proxy(upstream, None, trust).await;
+    let v1 = |ip: &str| format!("PROXY TCP4 {ip} 10.0.0.1 4000 443\r\n").into_bytes();
+    let mut v2 = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    v2.extend([198, 51, 100, 9, 10, 0, 0, 1, 1, 1, 1, 1]);
+
+    for (header, ip) in [(v1("203.0.113.7"), "203.0.113.7"), (v2, "198.51.100.9")] {
+        let dump = raw_get(proxy.addr, &header, "/headers").await;
+        assert!(dump.contains(&format!("x-forwarded-for: {ip}\n")), "{dump}");
+    }
+    // One client walks into the trap; the other one behind the same proxy is unaffected.
+    raw_get(proxy.addr, &v1("203.0.113.7"), "/_s/x").await;
+    let trapped = raw_get(proxy.addr, &v1("203.0.113.7"), "/fast").await;
+    assert!(trapped.starts_with("HTTP/1.1") && !trapped.contains("x-backend"));
+    let other = raw_get(proxy.addr, &v1("192.0.2.1"), "/fast").await;
+    assert!(other.contains("x-backend"));
+
+    assert_eq!(
+        raw_get(proxy.addr, b"", "/fast").await,
+        "",
+        "header is mandatory"
+    );
+}
+
+#[tokio::test]
+async fn untrusted_peers_cannot_forge_their_address() {
+    let upstream = start_upstream().await;
+    let trust = |c: &mut DaedalusConfig| c.server.trusted_proxies = vec!["10.0.0.0/8".into()];
+    let proxy = start_custom_proxy(upstream, None, trust).await;
+    let forged = b"PROXY TCP4 203.0.113.7 10.0.0.1 4000 443\r\n";
+    let response = raw_get(proxy.addr, forged, "/headers").await;
+    assert!(!response.contains("x-backend"), "{response}");
+    let direct = raw_get(proxy.addr, b"", "/headers").await;
+    assert!(direct.contains("x-forwarded-for: 127.0.0.1\n"), "{direct}");
+}
+
 #[tokio::test]
 async fn shutdown_finishes_open_requests() {
     let dir = TempDir::new();

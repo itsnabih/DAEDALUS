@@ -6,6 +6,9 @@ secret_key_env = "DAEDALUS_HMAC_SECRET"
 # Set both to terminate TLS (HTTP/2 via ALPN + JA4). Unset = cleartext HTTP/1.1 and h2c.
 # tls_cert_path = "certs/fullchain.pem"
 # tls_key_path = "certs/privkey.pem"
+# TCP load balancers that send the PROXY protocol (v1 or v2). List only their addresses:
+# whoever is listed here can claim any client address.
+# trusted_proxies = ["10.0.0.0/24"]
 
 [limits]
 max_tracked_actors = 100_000

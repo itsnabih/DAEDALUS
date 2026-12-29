@@ -129,7 +129,15 @@ mod xdp {
         pub fn attach(interface: &str, config: &DaedalusConfig) -> anyhow::Result<Self> {
             let listen: SocketAddr = config.server.listen_addr.parse().context("listen_addr")?;
             let port = listen.port();
-            let rate = config.ebpf.syn_rate_per_ip;
+            // A load balancer opens the connections of all clients from a few addresses.
+            let behind_proxy = !config.server.trusted_proxies.is_empty();
+            let rate = match config.ebpf.syn_rate_per_ip {
+                rate if rate > 0 && behind_proxy => {
+                    tracing::warn!("trusted_proxies is set; kernel SYN rate limit disabled");
+                    0
+                }
+                rate => rate,
+            };
             let cost_ns = 1_000_000_000u64.checked_div(rate.into()).unwrap_or(0);
 
             let mut ebpf = EbpfLoader::new()

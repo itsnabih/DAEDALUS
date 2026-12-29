@@ -107,7 +107,7 @@ Dua artefak hasil build ikut disimpan di repo, sehingga build biasa tidak membut
 
 Urutan di `daedalus-proxy/src/ingress.rs`:
 
-1. **Terima koneksi.** Permit semaphore (`max_connections`) diambil sebelum `accept`. Metadata SYN dibaca sekali per koneksi: dari peta eBPF, atau dari socket bila eBPF tidak aktif.
+1. **Terima koneksi.** Permit semaphore (`max_connections`) diambil sebelum `accept`. Koneksi dari `trusted_proxies` harus diawali header PROXY protocol, yang menentukan alamat klien. Untuk koneksi langsung, metadata SYN dibaca sekali: dari peta eBPF, atau dari socket bila eBPF tidak aktif.
 2. **TLS.** ClientHello diintip untuk menghitung JA4, lalu diputar ulang ke rustls. Batas waktu 10 detik.
 3. **Protokol.** Preface HTTP/2 dideteksi dari byte pertama. h2 lewat ALPN dan h2c sama-sama didukung.
 4. **`/robots.txt`.** Diambil dari backend lalu digabung dengan aturan jebakan. Tidak dinilai oleh mesin deteksi.
@@ -176,7 +176,7 @@ tolak bila  mulai - sekarang + biaya > 1 detik
 bila lolos  penuh_pada = mulai + biaya
 ```
 
-Dengan nilai bawaan 1.000 SYN/detik, satu sumber boleh mengirim ledakan 1.000 SYN lalu 1.000 per detik. Sumber adalah satu alamat IPv4 atau satu `/64` IPv6. Nilai 0 mematikan batas. Balapan antar-CPU pada entri yang sama dapat meloloskan sedikit SYN tambahan; ini diterima karena tidak berpengaruh pada tujuannya.
+Dengan nilai bawaan 1.000 SYN/detik, satu sumber boleh mengirim ledakan 1.000 SYN lalu 1.000 per detik. Sumber adalah satu alamat IPv4 atau satu `/64` IPv6. Nilai 0 mematikan batas. Batas ini juga mati otomatis bila `trusted_proxies` diisi, karena load balancer membuka koneksi semua klien dari segelintir alamat. Balapan antar-CPU pada entri yang sama dapat meloloskan sedikit SYN tambahan; ini diterima karena tidak berpengaruh pada tujuannya.
 
 ### 6.3 Hash opsi TCP
 
@@ -242,6 +242,36 @@ Saat startup, sampai 3 `GET` dikirim ke backend: `/`, lalu path yang tidak ada. 
 ### 7.6 Shutdown
 
 SIGTERM atau Ctrl-C menghentikan `accept`, meminta koneksi HTTP/1.1 dan HTTP/2 selesai secara tertib, dan menunggu maksimal 8 detik. Setelah itu log yang tertunda ditulis dengan batas 1 detik. Totalnya di bawah tenggat 10 detik milik Docker.
+
+### 7.7 PROXY protocol
+
+Load balancer TCP menyembunyikan alamat klien. PROXY protocol mengembalikannya lewat header pendek sebelum data koneksi (sebelum ClientHello bila memakai TLS). Implementasinya di `daedalus-proxy/src/proxy_protocol.rs`; versi 1 (teks) dan 2 (biner) dikenali otomatis.
+
+| Koneksi dari | Perilaku |
+| --- | --- |
+| Alamat di `trusted_proxies` | Header **wajib** ada dalam 10 detik. Tanpa header yang sah, koneksi ditutup dan dicatat sebagai peringatan. |
+| Alamat lain | Dianggap klien langsung. Header PROXY tidak dibaca dan request-nya ditolak sebagai HTTP atau TLS yang rusak. |
+
+- Alamat di header dipakai untuk identitas aktor, skor, verifikasi crawler, log, dan `X-Forwarded-For`.
+- `LOCAL` (v2) dan `UNKNOWN` (v1), yang lazim untuk health check, memakai alamat load balancer itu sendiri.
+- Metadata SYN dikosongkan, karena paket SYN berasal dari load balancer, bukan klien.
+- Ekstensi TLV versi 2 dilewati. Payload versi 2 dibatasi 4 KiB dan baris versi 1 dibatasi 107 byte.
+- Siapa pun yang terdaftar dapat mengaku sebagai alamat mana saja. Daftarkan sesempit mungkin dan pastikan klien tidak bisa menghubungi DAEDALUS dari rentang itu.
+- Canary listener tidak membaca PROXY protocol.
+
+Load balancer sebaiknya meneruskan TLS apa adanya (mode TCP). Bila TLS diakhiri di load balancer, JA4 tidak tersedia, `X-Forwarded-Proto` berisi `http`, dan cookie clearance tidak ditandai `Secure`.
+
+```text
+# HAProxy
+backend daedalus
+    mode tcp
+    server d1 10.0.0.20:8443 send-proxy-v2 check
+
+# nginx (modul stream)
+server { listen 443; proxy_pass 10.0.0.20:8443; proxy_protocol on; }
+```
+
+Untuk AWS Network Load Balancer, aktifkan atribut target group `proxy_protocol_v2.enabled`.
 
 ## 8. Plane 3: deteksi dan skor
 
@@ -480,6 +510,7 @@ Berkas `.env` di direktori kerja dimuat otomatis; variabel yang sudah ada di lin
 | `canary_listen_addr` | `0.0.0.0:9090` | Canary HTTP. |
 | `secret_key_env` | `DAEDALUS_HMAC_SECRET` | Nama variabel rahasia. |
 | `tls_cert_path`, `tls_key_path` | kosong | PEM. Keduanya atau tidak sama sekali. |
+| `trusted_proxies` | `[]` | Alamat atau CIDR load balancer yang mengirim PROXY protocol. |
 | **`[limits]`** | | |
 | `max_tracked_actors` | 100.000 | Kapasitas setiap cache per aktor. |
 | `actor_ttl_secs` | 900 | Aktor dilupakan setelah idle selama ini. |
@@ -567,7 +598,7 @@ Uji XDP wajib dijalankan setelah mengubah program BPF: kompilasi yang berhasil t
 ### 14.5 Daftar periksa produksi
 
 - [ ] Rahasia acak, tidak dipakai di lingkungan lain.
-- [ ] Klien terhubung langsung ke DAEDALUS, tanpa CDN atau load balancer L7 di depannya.
+- [ ] Klien terhubung langsung ke DAEDALUS, atau lewat load balancer TCP dengan PROXY protocol yang terdaftar di `trusted_proxies`.
 - [ ] Backend hanya bisa dicapai lewat DAEDALUS.
 - [ ] TLS diaktifkan; tanpa itu JA4 tidak tersedia.
 - [ ] Backend sudah hidup sebelum DAEDALUS dijalankan, agar kalibrasi mimicry berhasil.
@@ -610,7 +641,7 @@ Diukur 29 Desember 2026 di satu laptop (8 CPU logis, 16 GB) dengan WSL2, kernel 
 
 | Uji | Target | Hasil |
 | --- | --- | --- |
-| Unit dan end-to-end | Semua lolos | 78 di Windows, 79 di Linux |
+| Unit dan end-to-end | Semua lolos | 83 di Windows, 84 di Linux |
 | Laju pengunjung (240 detik) | ≥ 10.000 req/detik | 10.476 req/detik |
 | Request pengunjung gagal atau salah tuduh | 0 | 0 |
 | Latensi halaman saat beban, p50 / p99 | – | 0,9 ms / 3,7 ms |
@@ -657,7 +688,7 @@ Pemakaian memori mengikuti jumlah aktor aktif, bukan jumlah request. Sebagian be
 
 ## 19. Keterbatasan yang diketahui
 
-1. **CDN atau load balancer L7 di depan DAEDALUS tidak didukung.** Semua pengunjung akan terlihat sebagai satu alamat. PROXY protocol belum ada.
+1. **CDN dan load balancer yang hanya mengirim alamat klien lewat header HTTP** (misalnya `CF-Connecting-IP` atau `X-Forwarded-For`) tidak didukung. Semua pengunjung akan terlihat sebagai satu alamat. Load balancer TCP didukung lewat [PROXY protocol](#77-proxy-protocol), tetapi batas SYN di kernel ikut nonaktif.
 2. **Skor dipakai bersama** oleh pengguna dengan browser yang sama di satu `/24` (kantor, NAT operator). Satu pelaku dapat memengaruhi tetangganya sampai skornya turun.
 3. **State hanya di memori satu proses.** Tidak ada sinkronisasi antar-instance, dan restart menghapus skor serta registri honey-token.
 4. **Kunci AWS dan Stripe palsu** hanya terdeteksi bila dikirim ke canary listener. Pemakaiannya langsung ke AWS atau Stripe tidak terlihat.
@@ -694,6 +725,8 @@ Aturan yang dijaga di kode ini:
 | `[ebpf] needs Linux and a build with --features ebpf` | Binary dibangun tanpa fitur `ebpf`. |
 | `unable to open telemetry JSONL file` | Direktori log tidak dapat ditulis. Event dialihkan ke log proses. |
 | `telemetry overloaded; events dropped` | Disk terlalu lambat untuk laju event. |
-| Semua pengunjung mendapat tantangan | Hampir pasti ada proxy lain di depan DAEDALUS. |
+| Semua pengunjung mendapat tantangan | Hampir pasti ada proxy lain di depan DAEDALUS yang tidak mengirim PROXY protocol. |
+| `no client address` | Load balancer di `trusted_proxies` tidak mengirim header PROXY, atau ada klien biasa di rentang itu. |
+| Semua request lewat load balancer gagal dengan 400 atau error TLS | Load balancer mengirim header PROXY tetapi belum terdaftar di `trusted_proxies`. |
 | Pemantau internal masuk labirin | Beri header bypass. |
 | Uji beban macet di WSL | Jaringan mirrored mencegat `bind`. Gunakan `deploy/stress-no-bind.sh`. |
