@@ -4,6 +4,8 @@
 
 Kerangka kerja (*Cargo multi-crate workspace*) berbasis Rust untuk reverse proxy aktif & *deception gateway* 5-plane sesuai spesifikasi pada [daedalus_full_system_architecture_agent_implementation_blueprint.md](daedalus_full_system_architecture_agent_implementation_blueprint.md).
 
+Penjelasan teknis lengkap (algoritma, konfigurasi, deployment, hasil uji, keterbatasan): **[docs/PROJECT_DETAIL.md](docs/PROJECT_DETAIL.md)**.
+
 ## Arsitektur 5-Plane & Peta Crate
 
 | Plane | Crate | Tanggung Jawab Utama |
@@ -47,20 +49,42 @@ cargo run --bin daedalus
 cargo test --release -p daedalus-proxy --test proxy -- --ignored --nocapture
 ```
 
-### Build Plane 1 eBPF (Linux Only)
+### Plane 1 eBPF (Linux)
 
-Membutuhkan toolchain Linux nightly, `bpf-linker`, dan kapabilitas `CAP_BPF`/`CAP_NET_ADMIN`:
-
-```bash
-cd daedalus-ebpf
-cargo +nightly build --release --target=bpfel-unknown-none -Z build-std=core
-```
-
-Lalu aktifkan integrasi user-space di `daedalus-proxy`:
+Objek BPF siap pakai ada di `daedalus-proxy/assets/daedalus.bpf.o`, jadi toolchain stable sudah cukup:
 
 ```bash
-cargo build --release --features ebpf
+cargo build --release -p daedalus-proxy --features ebpf
+sudo deploy/test-xdp.sh target/release/daedalus   # uji di network namespace sementara
 ```
+
+Aktifkan dengan mengisi `interface` di bagian `[ebpf]`. Proses butuh `CAP_BPF`, `CAP_PERFMON`, dan `CAP_NET_ADMIN`; tanpa itu proxy tetap berjalan dan membaca metadata TCP dari socket.
+
+Hanya jika `daedalus-ebpf` atau `daedalus-ebpf-common` berubah (butuh nightly + `rust-src` dan `bpf-linker`):
+
+```bash
+(cd daedalus-ebpf && cargo +nightly build --release --target bpfel-unknown-none -Z build-std=core)
+cp daedalus-ebpf/target/bpfel-unknown-none/release/daedalus-ebpf daedalus-proxy/assets/daedalus.bpf.o
+```
+
+### Stress Test (Linux)
+
+```bash
+ulimit -n 65536
+cargo test --release -p daedalus-proxy --test stress -- --ignored --nocapture
+# WSL dengan jaringan mirrored: deploy/stress-no-bind.sh
+```
+
+### Deployment Produksi
+
+| Berkas | Fungsi |
+| --- | --- |
+| `deploy/daedalus.service` | Unit systemd ter-hardening; disarankan untuk mode eBPF |
+| `deploy/Dockerfile`, `deploy/docker-compose.yml` | Image distroless nonroot, root filesystem read-only |
+| `deploy/seccomp.json` | Daftar izin syscall untuk container |
+| `deploy/egress.nft` | Membatasi koneksi keluar ke backend dan DNS |
+
+Jangan memasang CDN atau load balancer L7 di depan DAEDALUS: semua pengunjung akan terlihat sebagai satu alamat.
 
 ### Rebuild Modul PoW WebAssembly
 
@@ -80,4 +104,4 @@ cp target/wasm32-unknown-unknown/release/daedalus_pow_wasm.wasm ../daedalus-laby
 - [x] **Phase 2**: Mesin deteksi `fuzzer`, `cadence`, `rmc`, `state_graph`, `headless`, `lol_html` tripwire, dan FCrDNS `verified_bots`.
 - [x] **Phase 3**: Seluruh generator labirin aktif (`api_labyrinth`, `anti_calibration`, `chimera`, `js_poison`, `html_labyrinth`, `browser_drain`, `trickle`).
 - [x] **Phase 4**: Dynamic Wasm PoW (`wasm_pow`), `AsyncJsonlLogger`, dan `CanaryCatcherServer`.
-- [ ] **Phase 5**: Program XDP `daedalus-ebpf` (`--features ebpf`), hardening seccomp/non-root, dan stress test 10k req/s.
+- [x] **Phase 5**: Program XDP `daedalus-ebpf` (`--features ebpf`), hardening seccomp/non-root, dan stress test 10k req/s.
